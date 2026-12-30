@@ -34,6 +34,7 @@ export type ProtectionReason =
   | "identifier"
   | "year_like"
   | "leading_zero_code"
+  | "scientific_notation"
   | "mixed_text"
   | "protected_column"
   | "protected_row"
@@ -113,6 +114,11 @@ export interface ScaleOptions {
   includePrivacyNote?: boolean;
   strictInputBalance?: boolean;
   /**
+   * When true, any residual unmasked numeric strings in prose or scientific notation
+   * cells also mark `auditReport.passed = false` and suppress `privacyNote`.
+   */
+  strictPrivacy?: boolean;
+  /**
    * Optional unit RNG in [0, 1) strictly for deterministic tests.
    * When omitted, CSPRNG (`globalThis.crypto.getRandomValues`) is always used.
    */
@@ -148,6 +154,12 @@ export interface ProtectedColumnInfo {
   reason: string;
 }
 
+export interface ProtectedRowInfo {
+  row: number;
+  label: string;
+  reason: string;
+}
+
 export interface SessionMap {
   version: "1.0.0";
   locale: Locale;
@@ -163,6 +175,7 @@ export interface SessionMap {
   rowLabels: string[];
   scaledColumns: number[];
   protectedColumns: ProtectedColumnInfo[];
+  protectedRows: ProtectedRowInfo[];
   cells: Record<string, SessionCellEntry>;
   valueIndex: Record<string, ValueIndexEntry[]>;
   collisions: ValueCollision[];
@@ -183,6 +196,8 @@ export interface EquationAuditEntry {
   passed: boolean;
 }
 
+export type VerificationStatus = "verified" | "unverified_no_equations" | "failed";
+
 export interface AuditReportSummary {
   totalEquations: number;
   passedEquations: number;
@@ -191,6 +206,7 @@ export interface AuditReportSummary {
   scaledCellCount: number;
   protectedCellCount: number;
   collisionCount: number;
+  verificationStatus?: VerificationStatus;
 }
 
 export interface AuditReport {
@@ -230,10 +246,14 @@ export interface VerifyResult {
 export type RestoreConflictCode =
   | "MISSING_SESSION_FIELD"
   | "INVALID_SESSION_MAP"
+  | "SESSION_INTEGRITY_MISMATCH"
   | "VALUE_COLLISION"
   | "CELL_MISMATCH"
+  | "HEADER_MISMATCH"
+  | "ROW_IDENTITY_MISMATCH"
   | "DIMENSION_MISMATCH"
-  | "UNMAPPED_VALUE";
+  | "UNMAPPED_VALUE"
+  | "PRECISION_LOSS";
 
 export interface RestoreConflict {
   code: RestoreConflictCode;

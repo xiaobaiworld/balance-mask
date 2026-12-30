@@ -34,5 +34,5 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Verify npm package contents
-        run: npm pack --dry-run
+      - name: Verify zero runtime dependencies and npm tarball manifest
+        run: npm run pack:check

@@ -18,24 +18,28 @@ const MONTH_YEAR_RE =
 const EIN_OR_DASHED_ID_RE = /^\d+(?:-\d+)+$/;
 const NON_US_CURRENCY_RE = /[€£¥₹₩₽₿]/;
 const LEADING_ZERO_INT_RE = /^0\d+$/;
+const SCIENTIFIC_NOTATION_RE = /^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$/;
 
-const PROTECTED_HEADER_KEYWORDS = new Set([
+/**
+ * Strong non-monetary / identifier header tokens that ALWAYS indicate a metadata
+ * column even when combined with a period word (e.g. "SKU Q4", "2026 Account ID").
+ * Intentionally excludes ambiguous monetary nouns like "account" (e.g. "Account Balance")
+ * and "rate" (e.g. "Unit Rate") so dollar-denominated columns are never silently skipped.
+ */
+const STRONG_PROTECTED_HEADER_KEYWORDS = new Set([
   "id",
   "ein",
   "ssn",
   "tin",
   "sku",
   "code",
-  "acct",
-  "account",
   "gl",
+  "number",
+  "no",
+  "num",
   "date",
-  "period",
-  "quarter",
-  "year",
   "ratio",
   "margin",
-  "rate",
   "pct",
   "percent",
   "percentage",
@@ -50,6 +54,8 @@ const PROTECTED_HEADER_KEYWORDS = new Set([
   "note",
   "notes",
   "memo",
+  "comment",
+  "comments",
   "description",
   "category",
   "metric",
@@ -59,15 +65,29 @@ const PROTECTED_HEADER_KEYWORDS = new Set([
   "ticker",
   "zip",
   "phone",
+  "status",
+  "currency",
+  "region",
+  "country",
 ]);
+
+/**
+ * Generic period-dimension headers (e.g. "Period", "Quarter", "Year", "Fiscal Year")
+ * that are protected ONLY when the header does NOT denote a specific period value
+ * column like "Q1 2026", "FY2026", or "Jan 2026".
+ */
+const GENERIC_PERIOD_HEADER_KEYWORDS = new Set(["period", "quarter", "year"]);
 
 const PERIOD_VALUE_HEADER_RE =
   /\b(?:Q[1-4]\b|FY\s*\d{2,4}\b|H[12]\b|(?:19|20)\d{2}\b|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b)/i;
 
+const ACCOUNT_ID_PHRASE_RE = /\b(?:acct|account)\s*(?:#|id|no|num|number|code)\b/i;
+
 /**
- * Determine whether a column header identifies a non-monetary metadata column
- * (e.g., "EIN", "SKU", "Date", "Operating Margin %", "Line Item").
- * Period value headers like "Q1 2026" or "FY2026" are NOT protected as metadata.
+ * Determine whether a column header identifies a non-monetary metadata column.
+ * Strong identifier tokens (SKU, ID, EIN, Account Number, etc.) ALWAYS take
+ * precedence over period words (fixing "SKU Q4" and "2026 Account ID").
+ * Monetary phrases like "Account Balance" and "Unit Rate" are NOT protected.
  */
 export function detectProtectedHeaderReason(header: string): string | null {
   const trimmed = header.trim();
@@ -77,20 +97,36 @@ export function detectProtectedHeaderReason(header: string): string | null {
   if (trimmed.includes("%")) {
     return "percentage_header";
   }
-  // Specific period labels (e.g. "Q1 2026", "FY2026", "2026-Q4", "Jan 2026") denote value columns
-  if (PERIOD_VALUE_HEADER_RE.test(trimmed)) {
-    return null;
+  if (ACCOUNT_ID_PHRASE_RE.test(trimmed)) {
+    return "header_phrase:account_id";
   }
+
   const normalized = trimmed.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   if (normalized === "line item" || normalized === "line items") {
     return "label_header";
   }
+  if (normalized === "account" || normalized === "acct") {
+    return "header_keyword:account";
+  }
+
   const tokens = normalized.split(/\s+/);
   for (const token of tokens) {
-    if (PROTECTED_HEADER_KEYWORDS.has(token)) {
+    if (STRONG_PROTECTED_HEADER_KEYWORDS.has(token)) {
       return `header_keyword:${token}`;
     }
   }
+
+  // Specific period labels (e.g. "Q1 2026", "FY2026", "Jan 2026") denote monetary value columns
+  if (PERIOD_VALUE_HEADER_RE.test(trimmed)) {
+    return null;
+  }
+
+  for (const token of tokens) {
+    if (GENERIC_PERIOD_HEADER_KEYWORDS.has(token)) {
+      return `header_keyword:${token}`;
+    }
+  }
+
   return null;
 }
 
@@ -280,6 +316,9 @@ export function classifyCell(raw: string): ClassifiedCell {
   if (LEADING_ZERO_INT_RE.test(trimmed)) {
     return { kind: "protected", reason: "leading_zero_code", raw };
   }
+  if (SCIENTIFIC_NOTATION_RE.test(trimmed)) {
+    return { kind: "protected", reason: "scientific_notation", raw };
+  }
   if (/^(?:19|20)\d{2}$/.test(trimmed)) {
     return { kind: "protected", reason: "year_like", raw };
   }
@@ -304,12 +343,15 @@ function addThousandsCommas(digits: string): string {
 /**
  * Format exact BigInt cents into an en-US monetary string preserving sign style,
  * dollar symbol, thousands grouping, and decimal places without floating-point math.
+ * Never silently truncates non-zero cents when `format.decimals === 0`.
  */
 export function formatEnUsMoney(cents: bigint, format: MoneyFormat): string {
   const isNegative = cents < 0n;
   const absCents = isNegative ? -cents : cents;
   const dollarsBig = absCents / 100n;
   const remCentsBig = absCents % 100n;
+
+  const effectiveDecimals: 0 | 2 = remCentsBig !== 0n ? 2 : format.decimals;
 
   const dollarsStr = dollarsBig.toString();
   const formattedDollars =
@@ -318,7 +360,7 @@ export function formatEnUsMoney(cents: bigint, format: MoneyFormat): string {
       : dollarsStr;
 
   const magnitude =
-    format.decimals === 2
+    effectiveDecimals === 2
       ? `${formattedDollars}.${remCentsBig.toString().padStart(2, "0")}`
       : formattedDollars;
 
@@ -411,6 +453,40 @@ export function formatPercentageScaled(scaledValue: bigint, decimals: number): s
   const whole = abs / scale;
   const frac = abs % scale;
   return `${neg ? "-" : ""}${whole.toString()}.${frac.toString().padStart(decimals, "0")}%`;
+}
+
+/**
+ * Exact BigInt floor division (toward -Infinity) for divisor `d > 0n`.
+ */
+export function floorDivBigInt(numerator: bigint, denominator: bigint): bigint {
+  if (denominator <= 0n) {
+    throw new Error("Denominator must be positive");
+  }
+  const rem = numerator % denominator;
+  if (rem === 0n) {
+    return numerator / denominator;
+  }
+  if (numerator >= 0n) {
+    return numerator / denominator;
+  }
+  return numerator / denominator - 1n;
+}
+
+/**
+ * Exact BigInt ceil division (toward +Infinity) for divisor `d > 0n`.
+ */
+export function ceilDivBigInt(numerator: bigint, denominator: bigint): bigint {
+  if (denominator <= 0n) {
+    throw new Error("Denominator must be positive");
+  }
+  const rem = numerator % denominator;
+  if (rem === 0n) {
+    return numerator / denominator;
+  }
+  if (numerator >= 0n) {
+    return numerator / denominator + 1n;
+  }
+  return numerator / denominator;
 }
 
 /**

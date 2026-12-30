@@ -2,7 +2,8 @@ import type { FormattedTable, TableInput } from "./types.js";
 
 /**
  * RFC 4180 compliant delimiter-separated parser supporting quoted fields,
- * escaped quotes (""), CRLF/LF line endings, and embedded commas/newlines.
+ * escaped quotes (""), CRLF/LF line endings, embedded commas/newlines,
+ * and final-line quoted empty cells ("").
  */
 export function parseDelimited(text: string, delimiter: "," | "\t"): string[][] {
   if (text.length === 0) {
@@ -13,6 +14,8 @@ export function parseDelimited(text: string, delimiter: "," | "\t"): string[][] 
   let row: string[] = [];
   let field = "";
   let inQuotes = false;
+  let fieldHasChars = false;
+  let rowHasField = false;
   let i = 0;
 
   // Strip UTF-8 BOM if present
@@ -39,8 +42,10 @@ export function parseDelimited(text: string, delimiter: "," | "\t"): string[][] 
       continue;
     }
 
-    if (ch === '"' && field.length === 0) {
+    if (ch === '"' && !fieldHasChars) {
       inQuotes = true;
+      fieldHasChars = true;
+      rowHasField = true;
       i += 1;
       continue;
     }
@@ -48,6 +53,8 @@ export function parseDelimited(text: string, delimiter: "," | "\t"): string[][] 
     if (ch === delimiter) {
       row.push(field);
       field = "";
+      fieldHasChars = false;
+      rowHasField = true;
       i += 1;
       continue;
     }
@@ -57,6 +64,8 @@ export function parseDelimited(text: string, delimiter: "," | "\t"): string[][] 
       rows.push(row);
       row = [];
       field = "";
+      fieldHasChars = false;
+      rowHasField = false;
       if (ch === "\r" && i + 1 < text.length && text[i + 1] === "\n") {
         i += 2;
       } else {
@@ -66,6 +75,8 @@ export function parseDelimited(text: string, delimiter: "," | "\t"): string[][] 
     }
 
     field += ch;
+    fieldHasChars = true;
+    rowHasField = true;
     i += 1;
   }
 
@@ -73,8 +84,8 @@ export function parseDelimited(text: string, delimiter: "," | "\t"): string[][] 
     throw new Error(`Malformed ${delimiter === "," ? "CSV" : "TSV"}: unterminated quoted field`);
   }
 
-  // Push trailing row only if there is remaining content or trailing delimiter
-  if (field.length > 0 || row.length > 0) {
+  // Push trailing row whenever any field started (including quoted empty "") or delimiter was seen
+  if (rowHasField || row.length > 0) {
     row.push(field);
     rows.push(row);
   }
@@ -90,7 +101,14 @@ export function parseTsv(tsv: string): string[][] {
   return parseDelimited(tsv, "\t");
 }
 
-function escapeDelimitedField(value: string, delimiter: "," | "\t"): string {
+function escapeDelimitedField(
+  value: string,
+  delimiter: "," | "\t",
+  forceQuoteEmpty: boolean
+): string {
+  if (value.length === 0 && forceQuoteEmpty) {
+    return '""';
+  }
   const needsQuote =
     value.includes(delimiter) ||
     value.includes('"') ||
@@ -104,7 +122,12 @@ function escapeDelimitedField(value: string, delimiter: "," | "\t"): string {
 
 export function formatDelimited(rows: readonly (readonly string[])[], delimiter: "," | "\t"): string {
   return rows
-    .map((row) => row.map((cell) => escapeDelimitedField(cell, delimiter)).join(delimiter))
+    .map((row) => {
+      const singleEmptyCol = row.length === 1 && row[0] === "";
+      return row
+        .map((cell) => escapeDelimitedField(cell, delimiter, singleEmptyCol))
+        .join(delimiter);
+    })
     .join("\n");
 }
 

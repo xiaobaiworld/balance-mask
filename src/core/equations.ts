@@ -16,6 +16,7 @@ import type {
   EquationAuditEntry,
   RowRef,
   TableInput,
+  VerificationStatus,
   VerifyOptions,
   VerifyResult,
 } from "./types.js";
@@ -27,6 +28,7 @@ export interface CellCoord {
 
 export interface ConcreteLinearEquation {
   kind: "linear";
+  uid: string;
   id: string;
   label?: string;
   type: "sum" | "diff";
@@ -39,6 +41,7 @@ export interface ConcreteLinearEquation {
 
 export interface ConcreteRatioEquation {
   kind: "ratio";
+  uid: string;
   id: string;
   label?: string;
   type: "ratio";
@@ -51,10 +54,147 @@ export interface ConcreteRatioEquation {
   decimals?: number;
 }
 
-export type ConcreteEquation = ConcreteLinearEquation | ConcreteRatioEquation;
+export interface UnmatchedEquation {
+  kind: "unmatched";
+  uid: string;
+  id: string;
+  label?: string;
+  type: "sum" | "diff" | "ratio";
+  targetLabel: string;
+  reason: string;
+}
+
+export type ConcreteEquation = ConcreteLinearEquation | ConcreteRatioEquation | UnmatchedEquation;
 
 export function cellKey(row: number, col: number): string {
   return `${row}:${col}`;
+}
+
+function isValidRef(ref: unknown): ref is number | string {
+  return (typeof ref === "number" && Number.isInteger(ref) && ref >= 0) || typeof ref === "string";
+}
+
+/**
+ * Strictly validate an equation specification at runtime so malformed types
+ * (e.g. type: "bogus" or id: "") are always rejected instead of silently falling through.
+ */
+export function validateBalanceEquation(eq: unknown, index: number): asserts eq is BalanceEquation {
+  if (typeof eq !== "object" || eq === null || Array.isArray(eq)) {
+    throw new Error(`INVALID_EQUATION: equations[${index}] must be an object`);
+  }
+  const obj = eq as Record<string, unknown>;
+
+  if (obj.id !== undefined) {
+    if (typeof obj.id !== "string" || obj.id.trim().length === 0) {
+      throw new Error(`INVALID_EQUATION: equations[${index}].id must be a non-empty string`);
+    }
+  }
+  if (obj.label !== undefined && typeof obj.label !== "string") {
+    throw new Error(`INVALID_EQUATION: equations[${index}].label must be a string`);
+  }
+  if (obj.axis !== undefined && obj.axis !== "row" && obj.axis !== "column") {
+    throw new Error(`INVALID_EQUATION: equations[${index}].axis must be "row" or "column"`);
+  }
+  if (obj.columns !== undefined) {
+    if (!Array.isArray(obj.columns) || !obj.columns.every(isValidRef)) {
+      throw new Error(`INVALID_EQUATION: equations[${index}].columns must be an array of column references`);
+    }
+  }
+  if (obj.rows !== undefined) {
+    if (!Array.isArray(obj.rows) || !obj.rows.every(isValidRef)) {
+      throw new Error(`INVALID_EQUATION: equations[${index}].rows must be an array of row references`);
+    }
+  }
+  if (!isValidRef(obj.target)) {
+    throw new Error(`INVALID_EQUATION: equations[${index}].target must be a string label or non-negative integer index`);
+  }
+
+  const type = obj.type;
+  if (type === "sum") {
+    const allowedKeys = new Set(["id", "label", "type", "axis", "target", "terms", "columns", "rows"]);
+    for (const k of Object.keys(obj)) {
+      if (!allowedKeys.has(k)) {
+        throw new Error(`INVALID_EQUATION: equations[${index}] has unexpected property "${k}"`);
+      }
+    }
+    if (!Array.isArray(obj.terms) || obj.terms.length === 0) {
+      throw new Error(`INVALID_EQUATION: equations[${index}].terms must be a non-empty array`);
+    }
+    for (let ti = 0; ti < obj.terms.length; ti++) {
+      const term = obj.terms[ti];
+      if (isValidRef(term)) continue;
+      if (typeof term === "object" && term !== null && !Array.isArray(term)) {
+        const tObj = term as Record<string, unknown>;
+        for (const tk of Object.keys(tObj)) {
+          if (tk !== "ref" && tk !== "sign") {
+            throw new Error(`INVALID_EQUATION: equations[${index}].terms[${ti}] has unexpected property "${tk}"`);
+          }
+        }
+        if (!isValidRef(tObj.ref)) {
+          throw new Error(`INVALID_EQUATION: equations[${index}].terms[${ti}].ref is invalid`);
+        }
+        if (tObj.sign !== undefined && tObj.sign !== 1 && tObj.sign !== -1) {
+          throw new Error(`INVALID_EQUATION: equations[${index}].terms[${ti}].sign must be 1 or -1`);
+        }
+        continue;
+      }
+      throw new Error(`INVALID_EQUATION: equations[${index}].terms[${ti}] is invalid`);
+    }
+    return;
+  }
+
+  if (type === "diff") {
+    const allowedKeys = new Set(["id", "label", "type", "axis", "target", "minuend", "subtrahend", "columns", "rows"]);
+    for (const k of Object.keys(obj)) {
+      if (!allowedKeys.has(k)) {
+        throw new Error(`INVALID_EQUATION: equations[${index}] has unexpected property "${k}"`);
+      }
+    }
+    if (!isValidRef(obj.minuend)) {
+      throw new Error(`INVALID_EQUATION: equations[${index}].minuend must be a valid reference`);
+    }
+    const sub = obj.subtrahend;
+    const validSub =
+      isValidRef(sub) || (Array.isArray(sub) && sub.length > 0 && sub.every(isValidRef));
+    if (!validSub) {
+      throw new Error(`INVALID_EQUATION: equations[${index}].subtrahend must be a reference or non-empty array of references`);
+    }
+    return;
+  }
+
+  if (type === "ratio") {
+    const allowedKeys = new Set([
+      "id",
+      "label",
+      "type",
+      "axis",
+      "target",
+      "numerator",
+      "denominator",
+      "decimals",
+      "columns",
+      "rows",
+    ]);
+    for (const k of Object.keys(obj)) {
+      if (!allowedKeys.has(k)) {
+        throw new Error(`INVALID_EQUATION: equations[${index}] has unexpected property "${k}"`);
+      }
+    }
+    if (!isValidRef(obj.numerator) || !isValidRef(obj.denominator)) {
+      throw new Error(`INVALID_EQUATION: equations[${index}] requires valid numerator and denominator references`);
+    }
+    if (
+      obj.decimals !== undefined &&
+      (!Number.isInteger(obj.decimals) || (obj.decimals as number) < 0 || (obj.decimals as number) > 6)
+    ) {
+      throw new Error(`INVALID_EQUATION: equations[${index}].decimals must be an integer between 0 and 6`);
+    }
+    return;
+  }
+
+  throw new Error(
+    `INVALID_EQUATION: equations[${index}].type must be one of "sum", "diff", "ratio" (received ${JSON.stringify(type)})`
+  );
 }
 
 export function resolveRowIndex(
@@ -145,14 +285,34 @@ export function resolveColIndex(
   throw new Error(`UNKNOWN_REFERENCE: Column header "${ref}" was not found`);
 }
 
-function formatScaledDecimal(absValue: bigint, decimals: number): string {
+function formatScaledErrorDecimal(absValue: bigint, decimals: number): string {
+  // Always emit at least 2 decimal places so error strings strictly satisfy schema `^\d+\.\d+$`
   if (decimals <= 0) {
-    return absValue.toString();
+    return `${absValue.toString()}.00`;
   }
   const scale = 10n ** BigInt(decimals);
   const whole = absValue / scale;
   const frac = absValue % scale;
-  return `${whole.toString()}.${frac.toString().padStart(decimals, "0")}`;
+  const fracStr = frac.toString().padStart(decimals, "0");
+  return decimals === 1 ? `${whole.toString()}.${fracStr}0` : `${whole.toString()}.${fracStr}`;
+}
+
+function columnHasNumericActivity(
+  rows: readonly (readonly string[])[],
+  col: number,
+  startRow: number
+): boolean {
+  for (let r = startRow; r < rows.length; r++) {
+    const raw = rows[r]?.[col] ?? "";
+    if (parseEnUsMoney(raw) || parsePercentage(raw)) {
+      return true;
+    }
+    const cls = classifyCell(raw);
+    if (cls.kind === "protected" && cls.reason === "scientific_notation") {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function expandEquations(
@@ -169,6 +329,20 @@ export function expandEquations(
   const startRow = hasHeaderRow ? 1 : 0;
   const headerRow = hasHeaderRow && rows.length > 0 ? rows[0]! : [];
 
+  // Count duplicate header names so concrete equation IDs never collide across columns (P1-7)
+  const headerCounts = new Map<string, number>();
+  for (let c = 0; c < colCount; c++) {
+    const name = hasHeaderRow ? (headerRow[c] ?? `Col ${c}`).trim() || `Col ${c}` : `Col ${c}`;
+    headerCounts.set(name, (headerCounts.get(name) ?? 0) + 1);
+  }
+
+  // Count duplicate row labels so column-axis equation IDs never collide across rows
+  const rowLabelCounts = new Map<string, number>();
+  for (let r = startRow; r < rows.length; r++) {
+    const name = (rows[r]?.[labelColumn] ?? `Row ${r}`).trim() || `Row ${r}`;
+    rowLabelCounts.set(name, (rowLabelCounts.get(name) ?? 0) + 1);
+  }
+
   const defaultProtectedCols = new Set<number>(options.protectedCols ?? []);
   if (!options.protectedCols) {
     for (let c = 0; c < colCount; c++) {
@@ -177,7 +351,18 @@ export function expandEquations(
         continue;
       }
       if (hasHeaderRow && detectProtectedHeaderReason(headerRow[c] ?? "") !== null) {
-        defaultProtectedCols.add(c);
+        // Still allow explicit "$" currency columns even in standalone verifyBalance
+        let hasExplicitDollar = false;
+        for (let r = startRow; r < rows.length; r++) {
+          const parsed = parseEnUsMoney(rows[r]?.[c] ?? "");
+          if (parsed && parsed.format.hasDollar) {
+            hasExplicitDollar = true;
+            break;
+          }
+        }
+        if (!hasExplicitDollar) {
+          defaultProtectedCols.add(c);
+        }
       }
     }
   }
@@ -186,8 +371,11 @@ export function expandEquations(
 
   for (let idx = 0; idx < equations.length; idx++) {
     const eq = equations[idx]!;
-    const baseId = eq.id ?? `eq-${idx + 1}`;
+    validateBalanceEquation(eq, idx);
+
+    const baseId = (eq.id ?? `eq-${idx + 1}`).trim();
     const axis = eq.axis ?? "row";
+    let emittedForThisEq = 0;
 
     if (axis === "row") {
       const targetRow = resolveRowIndex(eq.target, rows, hasHeaderRow, labelColumn);
@@ -200,19 +388,28 @@ export function expandEquations(
           );
 
       for (const col of candidateCols) {
-        const targetRaw = rows[targetRow]?.[col] ?? "";
-        const colName = hasHeaderRow ? (headerRow[col] ?? `Col ${col}`).trim() || `Col ${col}` : `Col ${col}`;
+        const isExplicit = Boolean(eq.columns);
+        const rawColName = hasHeaderRow
+          ? (headerRow[col] ?? `Col ${col}`).trim() || `Col ${col}`
+          : `Col ${col}`;
+        const isDupCol = (headerCounts.get(rawColName) ?? 0) > 1;
+        const colName = isDupCol ? `${rawColName} (col ${col})` : rawColName;
+        const colIdSuffix = isDupCol ? `${rawColName}[col:${col}]` : rawColName;
+        const eqId = candidateCols.length > 1 ? `${baseId}@${colIdSuffix}` : baseId;
+
+        // Only skip a column in implicit mode if the entire column has zero numeric/monetary/percentage activity
+        // AND is not the sole candidate column. Never skip a column just because targetRaw is "broken" / "ERROR"!
+        if (!isExplicit && candidateCols.length > 1 && !columnHasNumericActivity(rows, col, startRow)) {
+          continue;
+        }
 
         if (eq.type === "ratio") {
-          const isExplicit = Boolean(eq.columns);
-          if (!isExplicit && !parsePercentage(targetRaw)) {
-            continue;
-          }
           const numRow = resolveRowIndex(eq.numerator, rows, hasHeaderRow, labelColumn);
           const denRow = resolveRowIndex(eq.denominator, rows, hasHeaderRow, labelColumn);
           concrete.push({
             kind: "ratio",
-            id: candidateCols.length > 1 ? `${baseId}@${colName}` : baseId,
+            uid: `${idx}:${targetRow}:${col}`,
+            id: eqId,
             label: eq.label,
             type: "ratio",
             axis: "row",
@@ -223,11 +420,7 @@ export function expandEquations(
             denominator: { row: denRow, col },
             decimals: eq.decimals,
           });
-          continue;
-        }
-
-        const isExplicit = Boolean(eq.columns);
-        if (!isExplicit && !parseEnUsMoney(targetRaw)) {
+          emittedForThisEq += 1;
           continue;
         }
 
@@ -254,7 +447,8 @@ export function expandEquations(
 
         concrete.push({
           kind: "linear",
-          id: candidateCols.length > 1 ? `${baseId}@${colName}` : baseId,
+          uid: `${idx}:${targetRow}:${col}`,
+          id: eqId,
           label: eq.label,
           type: eq.type,
           axis: "row",
@@ -262,6 +456,19 @@ export function expandEquations(
           target: { row: targetRow, col },
           targetLabel: `${targetRowName} @ ${colName}`,
           terms,
+        });
+        emittedForThisEq += 1;
+      }
+
+      if (emittedForThisEq === 0) {
+        concrete.push({
+          kind: "unmatched",
+          uid: `${idx}:unmatched`,
+          id: baseId,
+          label: eq.label,
+          type: eq.type,
+          targetLabel: targetRowName,
+          reason: `Equation "${baseId}" matched zero eligible columns (all non-label columns were protected or absent).`,
         });
       }
     } else {
@@ -277,7 +484,11 @@ export function expandEquations(
 
       for (const row of candidateRows) {
         const targetRaw = rows[row]?.[targetCol] ?? "";
-        const rowName = (rows[row]?.[labelColumn] ?? `Row ${row}`).trim() || `Row ${row}`;
+        const rawRowName = (rows[row]?.[labelColumn] ?? `Row ${row}`).trim() || `Row ${row}`;
+        const isDupRow = (rowLabelCounts.get(rawRowName) ?? 0) > 1;
+        const rowName = isDupRow ? `${rawRowName} (row ${row})` : rawRowName;
+        const rowIdSuffix = isDupRow ? `${rawRowName}[row:${row}]` : rawRowName;
+        const eqId = candidateRows.length > 1 ? `${baseId}@${rowIdSuffix}` : baseId;
         const isExplicit = Boolean(eq.rows);
 
         if (eq.type === "ratio") {
@@ -288,7 +499,8 @@ export function expandEquations(
           const denCol = resolveColIndex(eq.denominator, rows, hasHeaderRow);
           concrete.push({
             kind: "ratio",
-            id: candidateRows.length > 1 ? `${baseId}@${rowName}` : baseId,
+            uid: `${idx}:${row}:${targetCol}`,
+            id: eqId,
             label: eq.label,
             type: "ratio",
             axis: "column",
@@ -299,10 +511,26 @@ export function expandEquations(
             denominator: { row, col: denCol },
             decimals: eq.decimals,
           });
+          emittedForThisEq += 1;
           continue;
         }
 
-        if (!isExplicit && !parseEnUsMoney(targetRaw)) {
+        // For column-axis linear equations, skip clearly non-monetary rows like percentage/date rows in implicit mode,
+        // BUT never skip if any term in the equation is monetary on this row (e.g. Q1=$100, Q2=$200, Total=broken)!
+        const termCols: number[] =
+          eq.type === "sum"
+            ? eq.terms.map((t) =>
+                resolveColIndex(typeof t === "object" && t !== null ? t.ref : t, rows, hasHeaderRow)
+              )
+            : [
+                resolveColIndex(eq.minuend, rows, hasHeaderRow),
+                ...(Array.isArray(eq.subtrahend) ? eq.subtrahend : [eq.subtrahend]).map((s) =>
+                  resolveColIndex(s, rows, hasHeaderRow)
+                ),
+              ];
+
+        const anyTermMoney = termCols.some((c) => parseEnUsMoney(rows[row]?.[c] ?? "") !== null);
+        if (!isExplicit && !parseEnUsMoney(targetRaw) && !anyTermMoney) {
           continue;
         }
 
@@ -329,7 +557,8 @@ export function expandEquations(
 
         concrete.push({
           kind: "linear",
-          id: candidateRows.length > 1 ? `${baseId}@${rowName}` : baseId,
+          uid: `${idx}:${row}:${targetCol}`,
+          id: eqId,
           label: eq.label,
           type: eq.type,
           axis: "column",
@@ -337,6 +566,19 @@ export function expandEquations(
           target: { row, col: targetCol },
           targetLabel: `${rowName} @ ${targetColName}`,
           terms,
+        });
+        emittedForThisEq += 1;
+      }
+
+      if (emittedForThisEq === 0) {
+        concrete.push({
+          kind: "unmatched",
+          uid: `${idx}:unmatched`,
+          id: baseId,
+          label: eq.label,
+          type: eq.type,
+          targetLabel: targetColName,
+          reason: `Column-axis equation "${baseId}" matched zero eligible rows.`,
         });
       }
     }
@@ -346,6 +588,7 @@ export function expandEquations(
 }
 
 export interface EvaluatedEquation {
+  uid: string;
   id: string;
   label?: string;
   type: "sum" | "diff" | "ratio";
@@ -356,6 +599,7 @@ export interface EvaluatedEquation {
   errorStr: string;
   errorCentsAbs: bigint | null;
   passed: boolean;
+  failureReason?: string;
 }
 
 function readCellCentsForEquation(raw: string): { cents: bigint; valid: boolean } {
@@ -374,11 +618,28 @@ export function evaluateConcreteEquation(
   rows: readonly (readonly string[])[],
   eq: ConcreteEquation
 ): EvaluatedEquation {
+  if (eq.kind === "unmatched") {
+    return {
+      uid: eq.uid,
+      id: eq.id,
+      label: eq.label,
+      type: eq.type,
+      target: eq.targetLabel,
+      expectedStr: "NaN",
+      actualStr: "(empty)",
+      errorStr: "NaN",
+      errorCentsAbs: null,
+      passed: false,
+      failureReason: eq.reason,
+    };
+  }
+
   if (eq.kind === "linear") {
     const targetRaw = rows[eq.target.row]?.[eq.target.col] ?? "";
     const targetMoney = parseEnUsMoney(targetRaw);
     if (!targetMoney) {
       return {
+        uid: eq.uid,
         id: eq.id,
         label: eq.label,
         type: eq.type,
@@ -389,6 +650,7 @@ export function evaluateConcreteEquation(
         errorStr: "NaN",
         errorCentsAbs: null,
         passed: false,
+        failureReason: `Target cell for equation "${eq.id}" (${eq.targetLabel}) is not a valid en-US monetary amount.`,
       };
     }
 
@@ -398,6 +660,7 @@ export function evaluateConcreteEquation(
       const parsed = readCellCentsForEquation(termRaw);
       if (!parsed.valid) {
         return {
+          uid: eq.uid,
           id: eq.id,
           label: eq.label,
           type: eq.type,
@@ -408,6 +671,7 @@ export function evaluateConcreteEquation(
           errorStr: "NaN",
           errorCentsAbs: null,
           passed: false,
+          failureReason: `Term cell at (${term.coord.row}, ${term.coord.col}) for equation "${eq.id}" is not a valid en-US monetary amount.`,
         };
       }
       expectedCents += term.sign === 1 ? parsed.cents : -parsed.cents;
@@ -415,6 +679,7 @@ export function evaluateConcreteEquation(
 
     const diffCents = absBigInt(targetMoney.cents - expectedCents);
     return {
+      uid: eq.uid,
       id: eq.id,
       label: eq.label,
       type: eq.type,
@@ -439,6 +704,7 @@ export function evaluateConcreteEquation(
 
   if (!targetPct || !numMoney || !denMoney || denMoney.cents === 0n) {
     return {
+      uid: eq.uid,
       id: eq.id,
       label: eq.label,
       type: "ratio",
@@ -449,12 +715,16 @@ export function evaluateConcreteEquation(
       errorStr: "NaN",
       errorCentsAbs: null,
       passed: false,
+      failureReason: `Ratio equation "${eq.id}" (${eq.targetLabel}) has unparseable operand or zero denominator.`,
     };
   }
 
   const decimals = eq.decimals ?? Math.max(2, targetPct.decimals);
   const scaleFactor = 10n ** BigInt(decimals);
-  const expectedScaled = roundHalfAwayFromZero(numMoney.cents * 100n * scaleFactor, denMoney.cents);
+  // Normalize sign so negative denominators (e.g. 1.00 / -4.00 = -25.00%) never throw (P1-2)
+  const normNum = denMoney.cents < 0n ? -numMoney.cents : numMoney.cents;
+  const normDen = denMoney.cents < 0n ? -denMoney.cents : denMoney.cents;
+  const expectedScaled = roundHalfAwayFromZero(normNum * 100n * scaleFactor, normDen);
 
   let actualScaled = targetPct.scaledValue;
   if (targetPct.decimals < decimals) {
@@ -468,6 +738,7 @@ export function evaluateConcreteEquation(
 
   const diffScaled = absBigInt(actualScaled - expectedScaled);
   return {
+    uid: eq.uid,
     id: eq.id,
     label: eq.label,
     type: "ratio",
@@ -475,7 +746,7 @@ export function evaluateConcreteEquation(
     target: eq.targetLabel,
     expectedStr: formatPercentageScaled(expectedScaled, decimals),
     actualStr: formatPercentageScaled(actualScaled, decimals),
-    errorStr: formatScaledDecimal(diffScaled, decimals),
+    errorStr: formatScaledErrorDecimal(diffScaled, decimals),
     errorCentsAbs: null,
     passed: diffScaled === 0n,
   };
@@ -488,15 +759,6 @@ export function evaluateConcreteEquation(
 export function sortLinearEquationsTopDown(
   linearEqs: readonly ConcreteLinearEquation[]
 ): ConcreteLinearEquation[] {
-  const byTarget = new Map<string, ConcreteLinearEquation[]>();
-  for (const eq of linearEqs) {
-    const key = cellKey(eq.target.row, eq.target.col);
-    const list = byTarget.get(key) ?? [];
-    list.push(eq);
-    byTarget.set(key, list);
-  }
-
-  // Edge: parentEq -> childEq when parentEq uses childEq.target as a term
   const n = linearEqs.length;
   const inDegree = new Array<number>(n).fill(0);
   const adj: number[][] = Array.from({ length: n }, () => []);
@@ -556,6 +818,9 @@ export function verifyBalance(
   equations: readonly BalanceEquation[],
   options: VerifyOptions = {}
 ): VerifyResult {
+  if (!Array.isArray(equations)) {
+    throw new Error("INVALID_EQUATION: equations must be an array");
+  }
   const rows = normalizeTableInput(table);
   const hasHeaderRow = options.hasHeaderRow ?? true;
   const labelColumn = options.labelColumn ?? 0;
@@ -569,6 +834,7 @@ export function verifyBalance(
   let passedCount = 0;
   let failedCount = 0;
   const entries: EquationAuditEntry[] = [];
+  const warnings: string[] = [];
 
   for (const eq of concrete) {
     const ev = evaluateConcreteEquation(rows, eq);
@@ -576,6 +842,9 @@ export function verifyBalance(
       passedCount += 1;
     } else {
       failedCount += 1;
+      if (ev.failureReason) {
+        warnings.push(ev.failureReason);
+      }
     }
     if (ev.errorCentsAbs !== null && ev.errorCentsAbs > maxAbsCents) {
       maxAbsCents = ev.errorCentsAbs;
@@ -594,7 +863,6 @@ export function verifyBalance(
     });
   }
 
-  // Count money vs protected cells for accurate standalone report metadata
   let moneyCells = 0;
   let protectedCells = 0;
   const startRow = hasHeaderRow ? 1 : 0;
@@ -614,6 +882,9 @@ export function verifyBalance(
   }
 
   const passed = failedCount === 0;
+  const verificationStatus: VerificationStatus =
+    !passed ? "failed" : entries.length === 0 ? "unverified_no_equations" : "verified";
+
   const auditReport: AuditReport = {
     schemaVersion: "1.0.0",
     tool: "balance-mask",
@@ -628,9 +899,10 @@ export function verifyBalance(
       scaledCellCount: moneyCells,
       protectedCellCount: protectedCells,
       collisionCount: 0,
+      verificationStatus,
     },
     equations: entries,
-    warnings: [],
+    warnings,
   };
 
   return { passed, auditReport };

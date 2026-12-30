@@ -111,6 +111,11 @@
           "type": "integer",
           "minimum": 0,
           "description": "Number of scaled values shared by two or more distinct original monetary amounts."
+        },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["verified", "unverified_no_equations", "failed"],
+          "description": "Distinguishes equation-verified output from pure scaling without declared equations or failed checks."
         }
       }
     },
@@ -183,7 +188,8 @@
         "maxAbsoluteError": "0.00",
         "scaledCellCount": 9,
         "protectedCellCount": 11,
-        "collisionCount": 0
+        "collisionCount": 0,
+        "verificationStatus": "verified"
       },
       "equations": [
         {

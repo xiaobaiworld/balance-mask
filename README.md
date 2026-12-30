@@ -1,6 +1,6 @@
 # balance-mask
 
-Zero-dependency TypeScript core library and local `stdio` MCP server for privacy-preserving scaling of `en-US` financial tables with exact `0.00` balance reconciliation.
+Zero-dependency TypeScript core library and local `stdio` MCP server for privacy-preserving scaling of `en-US` financial tables with exact bounded `0.00` balance reconciliation.
 
 Try the free browser-based version with no upload required at **[mask.shellnav.com](https://mask.shellnav.com)**.
 
@@ -8,7 +8,7 @@ Try the free browser-based version with no upload required at **[mask.shellnav.c
 
 When you paste a P&L, balance sheet, or budget into an LLM, naive rounding breaks accounting identities (`$0.01`–`$0.05` subtotal drift), while naive regex replacement corrupts margins (`%`), multiples (`2.5x`), dates (`2026-Q4`), and IDs (`EIN`).
 
-`balance-mask` scales monetary cells locally using a cryptographically random factor (`crypto.getRandomValues`) and exact `BigInt` Largest Remainder reconciliation so every declared sum, difference, and ratio holds with `0.00` error.
+`balance-mask` scales monetary cells locally using a cryptographically random factor (`crypto.getRandomValues`) and an exact `BigInt` bounded integer reconciler (`[floor, ceil]` per cell) so declared linear equations hold with `0.00` error without flipping signs or mutating zeros.
 
 ## Before / After Example (`en-US`)
 
@@ -27,15 +27,14 @@ When you paste a P&L, balance sheet, or budget into an LLM, naive rounding break
 | Filing Period | `2026-Q4` | `2026-Q4` | protected |
 | Entity EIN | `12-3456789` | `12-3456789` | protected |
 
-Every subtotal, net difference, and percentage ratio remains intact; no real dollar amounts leave your machine.
+## Properties & Honest Boundaries
 
-## Properties
-
-- **Single locale (`en-US`)**: Supports `$1,234.56`, accounting parentheses `($1,234.56)`, leading minus `-$1,234.56`, and trailing minus `1,234.56-`.
-- **Exact `BigInt` arithmetic**: No floating-point precision loss from `$0.03` to `$999,999,999.99+`.
-- **Cryptographic randomness**: Draws a fresh factor per run via `crypto.getRandomValues` (fails closed if CSPRNG is unavailable).
-- **Automatic cell protection**: Preserves `%`, `x` multiples, dates/quarters, EIN/SKU/ID codes, empty cells, `N/A`, `—`, and mixed-text notes.
-- **Fail-closed restoration guard**: Refuses silent overwrites and returns explicit conflicts if two distinct original values collide to the same scaled value or if required `sessionMap` fields are missing.
+- **Single locale (`en-US`)**: Supports `$1,234.56`, accounting parentheses `($1,234.56)`, leading minus `-$1,234.56`, and trailing minus `1,234.56-`. Non-USD currencies (`€`, `£`, `¥`) are left untouched.
+- **Exact `BigInt` bounded reconciliation**: Solves multi-level accounting trees, 2D row+column cross-tabs, and overlapping shared-variable linear equations strictly within `[floor(v*k), ceil(v*k)]` per cell — guaranteeing `0` sign flips, `0` zero-to-nonzero mutations, and `< 1` unit deviation per cell.
+- **Fail-closed infeasibility**: If a constraint system has no feasible bounded integer solution (for example, when a non-zero protected row is fixed inside a scaled total, or an over-constrained fixed factor violates a ratio on very small denominators), `balance-mask` explicitly reports `passed: false` with diagnostic warnings and suppresses `privacyNote` rather than forging a fake pass.
+- **Cryptographic randomness**: Draws a fresh factor per run via `crypto.getRandomValues` (fails closed if CSPRNG is unavailable). Proportional scaling obfuscates absolute magnitudes while preserving ratios; it is not formal k-anonymity or encryption.
+- **Automatic cell protection & conflict warnings**: Preserves `%`, `x` multiples, dates/quarters, EIN/SKU/ID codes (including period-qualified ID headers like `SKU Q4` or `2026 Account ID`), empty cells, `N/A`, `—`, scientific notation, and mixed-text notes. Flags header-vs-`$` conflicts (`COLUMN_CURRENCY_CONFLICT`), unmasked prose/scientific numbers, and zero-cell scaling (`NO_CELLS_SCALED`).
+- **Fail-closed restoration guard**: Verifies full bidirectional consistency of `sessionMap` (`cells` ↔ `valueIndex` ↔ `collisions`), header & row-label identity, and `protectedRows`; aborts without writing on collisions, reordered rows, tampered cells, or corrupted maps.
 - **Zero runtime dependencies & zero network calls**: Pure TypeScript core (browser and Node.js compatible) + local `stdio` MCP server.
 
 ## Node / TypeScript Usage
@@ -58,7 +57,7 @@ const rows = [
   ["Services Revenue", "$198,456.78"],
   ["Licensing Revenue", "$381,419.77"],
   ["Total Revenue", "$1,000,000.00"],
-  ["COGS", "$312,345.67"],
+  ["Cost of Goods Sold", "$312,345.67"],
   ["Operating Expenses", "$432,654.33"],
   ["Total Expenses", "$745,000.00"],
   ["Net Operating Income", "$255,000.00"],
@@ -67,12 +66,12 @@ const rows = [
 
 const equations: BalanceEquation[] = [
   { id: "total-revenue", type: "sum", target: "Total Revenue", terms: ["Product Revenue", "Services Revenue", "Licensing Revenue"] },
-  { id: "total-expenses", type: "sum", target: "Total Expenses", terms: ["COGS", "Operating Expenses"] },
+  { id: "total-expenses", type: "sum", target: "Total Expenses", terms: ["Cost of Goods Sold", "Operating Expenses"] },
   { id: "net-operating-income", type: "diff", target: "Net Operating Income", minuend: "Total Revenue", subtrahend: "Total Expenses" },
   { id: "operating-margin", type: "ratio", target: "Operating Margin", numerator: "Net Operating Income", denominator: "Total Revenue" },
 ];
 
-// 1. Mask locally with 0.00 residual reconciliation
+// 1. Mask locally with bounded 0.00 residual reconciliation
 const masked = scaleFinancialTable({ rows }, { equations });
 console.log(masked.auditReport.passed); // true
 console.log(masked.auditReport.summary.maxAbsoluteError); // "0.00"
@@ -93,20 +92,39 @@ console.log(restored.restoredText);
 
 ## Local `stdio` MCP Server
 
-`balance-mask` ships a local-only `stdio` MCP server (`balance-mask-mcp`) with **0 network calls** and 3 tools:
+`balance-mask` ships a local-only `stdio` MCP server binary (`balance-mask-mcp`) with **0 network calls** and 3 tools:
 
-- `scale_financial_table`
-- `verify_balance`
-- `restore_table`
+- `scale_financial_table` — masks a local `.csv`/`.tsv` file (`filePath`, recommended) or inline table, stores the reversible `sessionMap` privately in local process memory, and returns **only** the masked table, sanitized audit report (with original figures stripped), and an opaque `sessionId`.
+- `verify_balance` — verifies declared `sum`, `diff`, and `ratio` equations on any table.
+- `restore_table` — restores masked tables or AI prose locally using `sessionId`.
 
-Add to your MCP client configuration (Claude Desktop, Cursor, Windsurf, or any stdio MCP host):
+### Trust & Data Boundary
+
+- **Do not paste raw confidential tables directly into a cloud LLM chat prompt**: if a cloud model constructs inline `rows`/`csv`/`tsv` tool arguments from chat text, the cloud provider has already seen the raw figures before the local MCP tool runs.
+- **Recommended workflow**: Pass a local `filePath` (`.csv` or `.tsv`, optionally restricted via `BALANCE_MASK_ALLOWED_DIR`) to `scale_financial_table` so the MCP server reads raw figures directly from local disk and only exposes masked values + an opaque `sessionId` to the model. Alternatively, mask locally via the Node API or **[mask.shellnav.com](https://mask.shellnav.com)** before pasting into chat.
+
+### MCP Client Configuration
+
+Using a local installation (`npm install balance-mask`):
+
+```json
+{
+  "mcpServers": {
+    "balance-mask": {
+      "command": "./node_modules/.bin/balance-mask-mcp"
+    }
+  }
+}
+```
+
+Or via `npx` targeting the published `balance-mask` package and its `balance-mask-mcp` binary:
 
 ```json
 {
   "mcpServers": {
     "balance-mask": {
       "command": "npx",
-      "args": ["-y", "balance-mask-mcp"]
+      "args": ["-y", "--package=balance-mask", "balance-mask-mcp"]
     }
   }
 }

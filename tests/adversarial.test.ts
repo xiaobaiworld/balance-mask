@@ -638,14 +638,28 @@ describe("balance-mask adversarial verification suite (10 groups + Schema 2020-1
         name: "scale_financial_table",
         arguments: { rows, equations },
       });
+      const scaleRawText = ((scaleRes.result as Record<string, unknown>).content as Array<{ text: string }>)[0]!.text;
       const scaleContent = (scaleRes.result as Record<string, unknown>).structuredContent as {
+        sessionId: string;
         scaledTable: { rows: string[][]; csv: string };
-        sessionMap: SessionMap;
-        auditReport: { passed: boolean; summary: { maxAbsoluteError: string } };
+        auditReport: { passed: boolean; summary: { maxAbsoluteError: string }; equations: Array<Record<string, unknown>> };
+        sessionMap?: unknown;
+        factor?: unknown;
       };
       assert.equal((scaleRes.result as Record<string, unknown>).isError, false);
       assert.equal(scaleContent.auditReport.passed, true);
       assert.equal(scaleContent.auditReport.summary.maxAbsoluteError, "0.00");
+      assert.match(scaleContent.sessionId, /^bm_sess_[0-9a-f]{32}$/);
+      // P0-7: Zero original value or sessionMap/factor leakage over MCP
+      assert.equal(scaleContent.sessionMap, undefined);
+      assert.equal(scaleContent.factor, undefined);
+      assert.equal(scaleRawText.includes("120,000.01"), false);
+      assert.equal(scaleRawText.includes("200,000.03"), false);
+      for (const eq of scaleContent.auditReport.equations) {
+        assert.equal(eq.originalExpected, undefined);
+        assert.equal(eq.originalActual, undefined);
+        assert.equal(eq.originalError, undefined);
+      }
 
       // 5) tools/call -> verify_balance
       const verifyRes = await rpc(4, "tools/call", {
@@ -659,14 +673,14 @@ describe("balance-mask adversarial verification suite (10 groups + Schema 2020-1
       assert.equal(verifyContent.passed, true);
       assert.equal(verifyContent.auditReport.summary.maxAbsoluteError, "0.00");
 
-      // 6) tools/call -> restore_table (AI prose restoration)
+      // 6) tools/call -> restore_table (AI prose restoration using opaque local sessionId)
       const scaledNetIncome = scaleContent.scaledTable.rows[5]![1]!;
       const scaledTotalRev = scaleContent.scaledTable.rows[3]![1]!;
       const restoreProseRes = await rpc(5, "tools/call", {
         name: "restore_table",
         arguments: {
           text: `Net Income was ${scaledNetIncome} on Total Revenue of ${scaledTotalRev} (30.00% margin).`,
-          sessionMap: scaleContent.sessionMap,
+          sessionId: scaleContent.sessionId,
         },
       });
       const restoreProseContent = (restoreProseRes.result as Record<string, unknown>)
@@ -678,12 +692,12 @@ describe("balance-mask adversarial verification suite (10 groups + Schema 2020-1
         "Net Income was $60,000.00 on Total Revenue of $200,000.03 (30.00% margin)."
       );
 
-      // 7) tools/call -> restore_table (structured table restoration)
+      // 7) tools/call -> restore_table (structured table restoration using opaque local sessionId)
       const restoreTableRes = await rpc(6, "tools/call", {
         name: "restore_table",
         arguments: {
           csv: scaleContent.scaledTable.csv,
-          sessionMap: scaleContent.sessionMap,
+          sessionId: scaleContent.sessionId,
         },
       });
       const restoreTableContent = (restoreTableRes.result as Record<string, unknown>)
@@ -691,12 +705,12 @@ describe("balance-mask adversarial verification suite (10 groups + Schema 2020-1
       assert.equal(restoreTableContent.passed, true);
       assert.deepEqual(restoreTableContent.restoredTable.rows, rows);
 
-      // 8) tools/call -> restore_table with broken sessionMap must fail closed with isError: true
+      // 8) tools/call -> restore_table with unknown sessionId must fail closed with isError: true
       const brokenMapRes = await rpc(7, "tools/call", {
         name: "restore_table",
         arguments: {
           csv: scaleContent.scaledTable.csv,
-          sessionMap: { version: "1.0.0", locale: "en-US" },
+          sessionId: "bm_sess_00000000000000000000000000000000",
         },
       });
       assert.equal((brokenMapRes.result as Record<string, unknown>).isError, true);

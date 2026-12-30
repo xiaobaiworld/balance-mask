@@ -38,6 +38,7 @@ export type {
   ParsedMoney,
   ProtectedCell,
   ProtectedColumnInfo,
+  ProtectedRowInfo,
   ProtectionReason,
   RatioEquation,
   RestoreConflict,
@@ -53,6 +54,7 @@ export type {
   TableInput,
   ValueCollision,
   ValueIndexEntry,
+  VerificationStatus,
   VerifyOptions,
   VerifyResult,
 } from "./core/types.js";

@@ -10,10 +10,13 @@ import {
 } from "./equations.js";
 import {
   absBigInt,
+  ceilDivBigInt,
   classifyCell,
   detectProtectedHeaderReason,
+  floorDivBigInt,
   formatCentsDecimal,
   formatEnUsMoney,
+  parseEnUsMoney,
   roundHalfAwayFromZero,
 } from "./money.js";
 import { generateScaleFactor } from "./random.js";
@@ -23,6 +26,7 @@ import type {
   MoneyFormat,
   ParsedMoney,
   ProtectedColumnInfo,
+  ProtectedRowInfo,
   ScaleOptions,
   ScaleResult,
   SessionCellEntry,
@@ -30,6 +34,7 @@ import type {
   TableInput,
   ValueCollision,
   ValueIndexEntry,
+  VerificationStatus,
 } from "./types.js";
 
 export const DEFAULT_PRIVACY_NOTE = [
@@ -45,227 +50,669 @@ interface WorkingCell {
   format: MoneyFormat;
   unitCents: bigint; // 1n for cents (.xx), 100n for pure whole dollars
   scaledCents: bigint;
-  fixed: boolean;
+}
+
+interface BoundedVar {
+  key: string;
+  cell: WorkingCell | null; // null if protected or empty fixed cell
+  lower: bigint; // in component units
+  upper: bigint; // in component units (upper - lower <= 1n)
+  /** Exact BigInt L1 cost change when selecting upper (b=1) instead of lower (b=0). */
+  costDelta: bigint;
+}
+
+interface ReducedEquation {
+  varIndices: number[];
+  coeffs: number[];
+  rhs: bigint; // sum(coeffs[k] * b[varIndices[k]]) === rhs
+}
+
+const MAX_SEARCH_NODES = 120_000;
+
+/**
+ * Partition balanced linear equations into connected components sharing any cell.
+ */
+function partitionComponents(
+  eqs: readonly ConcreteLinearEquation[]
+): ConcreteLinearEquation[][] {
+  const n = eqs.length;
+  if (n === 0) return [];
+
+  const cellToEqs = new Map<string, number[]>();
+  const addCell = (key: string, idx: number) => {
+    const arr = cellToEqs.get(key) ?? [];
+    arr.push(idx);
+    cellToEqs.set(key, arr);
+  };
+
+  for (let i = 0; i < n; i++) {
+    const eq = eqs[i]!;
+    addCell(cellKey(eq.target.row, eq.target.col), i);
+    for (const t of eq.terms) {
+      addCell(cellKey(t.coord.row, t.coord.col), i);
+    }
+  }
+
+  const visited = new Uint8Array(n);
+  const components: ConcreteLinearEquation[][] = [];
+
+  for (let i = 0; i < n; i++) {
+    if (visited[i]) continue;
+    const comp: ConcreteLinearEquation[] = [];
+    const queue = [i];
+    visited[i] = 1;
+
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      const eq = eqs[curr]!;
+      comp.push(eq);
+
+      const keys = [cellKey(eq.target.row, eq.target.col)];
+      for (const t of eq.terms) {
+        keys.push(cellKey(t.coord.row, t.coord.col));
+      }
+      for (const k of keys) {
+        for (const neighbor of cellToEqs.get(k) ?? []) {
+          if (!visited[neighbor]) {
+            visited[neighbor] = 1;
+            queue.push(neighbor);
+          }
+        }
+      }
+    }
+    components.push(comp);
+  }
+
+  return components;
 }
 
 /**
- * Allocate discrepancy `delta` (in multiples of `unit`) across unfixed terms
- * of a linear equation using exact BigInt Largest Remainder (minimum residual).
+ * Build exact [floor(y*), ceil(y*)] variable bounds for every cell in a component.
+ * - Protected monetary cells are locked to their real original value (P1-3).
+ * - Zero cells are locked to 0 (never broken, P0-3).
+ * - Positive cells have 0 <= L <= U (never flipped negative, P0-3).
+ * - Negative cells have L <= U <= 0 (never flipped positive, P0-3).
+ * - Every scalable cell satisfies U - L <= 1 (bounded within < 1 unit of exact y*).
  */
-function reconcileEquationTerms(
-  eq: ConcreteLinearEquation,
+function buildComponentBounds(
+  compEqs: readonly ConcreteLinearEquation[],
   working: Map<string, WorkingCell>,
+  originalRows: readonly (readonly string[])[],
+  unitCents: bigint,
   factorNum: bigint,
   factorDen: bigint
-): void {
-  const targetCell = working.get(cellKey(eq.target.row, eq.target.col));
-  if (!targetCell) {
-    return;
-  }
+): { vars: BoundedVar[]; varIndexByKey: Map<string, number> } {
+  const varIndexByKey = new Map<string, number>();
+  const vars: BoundedVar[] = [];
 
-  // Ensure target is fixed first (roots default to naive rounded scaled value)
-  targetCell.fixed = true;
+  const registerCell = (row: number, col: number) => {
+    const key = cellKey(row, col);
+    if (varIndexByKey.has(key)) return;
 
-  let fixedSum = 0n;
-  const unfixed: Array<{ cell: WorkingCell; sign: 1 | -1; key: string }> = [];
-
-  for (const term of eq.terms) {
-    const key = cellKey(term.coord.row, term.coord.col);
-    const cell = working.get(key);
-    if (!cell) {
-      // Empty/sentinel term counts as 0n and stays protected
-      continue;
+    const w = working.get(key);
+    if (w) {
+      const origUnits = w.originalCents / unitCents;
+      if (origUnits === 0n) {
+        varIndexByKey.set(key, vars.length);
+        vars.push({ key, cell: w, lower: 0n, upper: 0n, costDelta: 0n });
+        return;
+      }
+      const scaledNum = origUnits * factorNum;
+      const lower = floorDivBigInt(scaledNum, factorDen);
+      const upper = ceilDivBigInt(scaledNum, factorDen);
+      const rem = scaledNum - lower * factorDen; // 0 <= rem < factorDen
+      // L1(upper) - L1(lower) = (factorDen - rem) - rem = factorDen - 2*rem
+      const costDelta = upper > lower ? factorDen - 2n * rem : 0n;
+      varIndexByKey.set(key, vars.length);
+      vars.push({ key, cell: w, lower, upper, costDelta });
+      return;
     }
-    if (cell.fixed) {
-      fixedSum += term.sign === 1 ? cell.scaledCents : -cell.scaledCents;
-    } else {
-      unfixed.push({ cell, sign: term.sign, key });
+
+    // Cell is NOT in working: either protected monetary (lock at REAL original value!) or empty/sentinel (0)
+    const raw = originalRows[row]?.[col] ?? "";
+    const parsed = parseEnUsMoney(raw);
+    const fixedUnits = parsed ? parsed.cents / unitCents : 0n;
+    varIndexByKey.set(key, vars.length);
+    vars.push({ key, cell: null, lower: fixedUnits, upper: fixedUnits, costDelta: 0n });
+  };
+
+  for (const eq of compEqs) {
+    registerCell(eq.target.row, eq.target.col);
+    for (const t of eq.terms) {
+      registerCell(t.coord.row, t.coord.col);
     }
   }
 
-  if (unfixed.length === 0) {
-    return;
+  return { vars, varIndexByKey };
+}
+
+/**
+ * Exact O(n log n) Tree DP solver for pure tree components (each cell is target of
+ * at most 1 equation and appears as a term in at most 1 equation).
+ * Returns optimal binary assignment per variable in `vars`, or null if infeasible.
+ */
+function solveTreeComponent(
+  compEqs: readonly ConcreteLinearEquation[],
+  vars: readonly BoundedVar[],
+  varIndexByKey: Map<string, number>
+): Int8Array | null {
+  // Verify strict tree structure: every target unique, every term cell appears at most once
+  const targetToEq = new Map<number, ConcreteLinearEquation>();
+  const termUsage = new Map<number, number>();
+
+  for (const eq of compEqs) {
+    const tIdx = varIndexByKey.get(cellKey(eq.target.row, eq.target.col))!;
+    if (targetToEq.has(tIdx)) {
+      return null; // Not a tree (multiple equations share same target, e.g. 2D grand total)
+    }
+    targetToEq.set(tIdx, eq);
+    for (const t of eq.terms) {
+      const cIdx = varIndexByKey.get(cellKey(t.coord.row, t.coord.col))!;
+      const count = (termUsage.get(cIdx) ?? 0) + 1;
+      if (count > 1) {
+        return null; // Not a tree (shared variable across equations)
+      }
+      termUsage.set(cIdx, count);
+    }
   }
 
-  let currentUnfixedSum = 0n;
-  for (const item of unfixed) {
-    currentUnfixedSum += item.sign === 1 ? item.cell.scaledCents : -item.cell.scaledCents;
-  }
+  // Topological order: roots first, leaves last
+  const sortedTopDown = sortLinearEquationsTopDown(compEqs);
+  const rootEq = sortedTopDown[0]!;
+  const rootIdx = varIndexByKey.get(cellKey(rootEq.target.row, rootEq.target.col))!;
 
-  const unit = targetCell.unitCents;
-  let delta = targetCell.scaledCents - (fixedSum + currentUnfixedSum);
+  // dpCost[v][b] = minimum subtree L1 delta cost (including v's own costDelta * b), or null if infeasible
+  const dpCost: Array<[bigint | null, bigint | null]> = vars.map((v) => [
+    0n,
+    v.upper > v.lower ? v.costDelta : null,
+  ]);
+  // Store chosen child b values for reconstruction: dpChoice[v][b] = Map<childIdx, 0 | 1>
+  const dpChoice: Array<[Map<number, 0 | 1> | null, Map<number, 0 | 1> | null]> = vars.map(() => [
+    null,
+    null,
+  ]);
 
-  if (delta !== 0n) {
-    const stepDirection = delta > 0n ? 1n : -1n;
-    let remainingSteps = absBigInt(delta) / unit;
+  // Process bottom-up (reverse topological order)
+  for (let i = sortedTopDown.length - 1; i >= 0; i--) {
+    const eq = sortedTopDown[i]!;
+    const u = varIndexByKey.get(cellKey(eq.target.row, eq.target.col))!;
+    const uVar = vars[u]!;
 
-    // Signed contribution residual numerator over factorDen:
-    // u_i = sign_i * (originalCents_i * N - scaledCents_i * D)
-    // Larger u_i means adding +sign_i*unit moves closer to the exact scaled value.
-    const score = (item: { cell: WorkingCell; sign: 1 | -1 }): bigint => {
-      const residual = item.cell.originalCents * factorNum - item.cell.scaledCents * factorDen;
-      return item.sign === 1 ? residual : -residual;
-    };
+    // Compute baseline residual R_u = L_u - sum(s_j * L_j)
+    let baseChildLowerSum = 0n;
+    const children: Array<{ idx: number; sign: 1 | -1 }> = [];
+    for (const t of eq.terms) {
+      const cIdx = varIndexByKey.get(cellKey(t.coord.row, t.coord.col))!;
+      const cVar = vars[cIdx]!;
+      baseChildLowerSum += t.sign === 1 ? cVar.lower : -cVar.lower;
+      children.push({ idx: cIdx, sign: t.sign });
+    }
+    const R_u = uVar.lower - baseChildLowerSum;
 
-    const nonzeroOriginals = unfixed.filter((item) => item.cell.originalCents !== 0n);
-    const basePool = nonzeroOriginals.length > 0 ? nonzeroOriginals : unfixed;
+    const allowedBu: Array<0 | 1> = uVar.upper > uVar.lower ? [0, 1] : [0];
+    const newCosts: [bigint | null, bigint | null] = [null, null];
+    const newChoices: [Map<number, 0 | 1> | null, Map<number, 0 | 1> | null] = [null, null];
 
-    // Guard: avoid collapsing a small non-zero scaled amount (e.g. $0.01) to $0.00 if other terms exist
-    const nonCollapsingPool = basePool.filter((item) => {
-      const proposed = item.cell.scaledCents + stepDirection * BigInt(item.sign) * unit;
-      return proposed !== 0n;
-    });
-    const activePool = nonCollapsingPool.length > 0 ? nonCollapsingPool : basePool;
+    for (const bu of allowedBu) {
+      let forcedSum = 0n;
+      let baseCost = bu === 1 ? uVar.costDelta : 0n;
+      let impossible = false;
+      const choiceMap = new Map<number, 0 | 1>();
 
-    while (remainingSteps > 0n) {
-      const sorted = [...activePool].sort((a, b) => {
-        const sa = score(a);
-        const sb = score(b);
-        if (sa !== sb) {
-          if (stepDirection > 0n) {
-            return sb > sa ? 1 : -1;
-          }
-          return sa > sb ? 1 : -1;
+      interface ChoiceChild {
+        idx: number;
+        sign: 1 | -1;
+        mc: bigint; // marginal cost of setting x_j = 1 (which increases sum by +1)
+        key: string;
+      }
+      const freeChildren: ChoiceChild[] = [];
+
+      for (const ch of children) {
+        const c0 = dpCost[ch.idx]![0];
+        const c1 = dpCost[ch.idx]![1];
+        if (c0 === null && c1 === null) {
+          impossible = true;
+          break;
         }
-        // Deterministic tie-breaker: larger absolute original magnitude first, then coordinate order
-        const magA = absBigInt(a.cell.originalCents);
-        const magB = absBigInt(b.cell.originalCents);
-        if (magA !== magB) {
-          return magB > magA ? 1 : -1;
+        if (c0 !== null && c1 === null) {
+          choiceMap.set(ch.idx, 0);
+          baseCost += c0;
+          continue;
         }
+        if (c0 === null && c1 !== null) {
+          choiceMap.set(ch.idx, 1);
+          forcedSum += BigInt(ch.sign);
+          baseCost += c1;
+          continue;
+        }
+        // Both b=0 and b=1 feasible: transform to x_j in {0, 1} contributing +x_j
+        if (ch.sign === 1) {
+          baseCost += c0!;
+          freeChildren.push({ idx: ch.idx, sign: 1, mc: c1! - c0!, key: vars[ch.idx]!.key });
+        } else {
+          // -b_j = -1 + (1 - b_j) = -1 + x_j
+          forcedSum -= 1n;
+          baseCost += c1!;
+          freeChildren.push({ idx: ch.idx, sign: -1, mc: c0! - c1!, key: vars[ch.idx]!.key });
+        }
+      }
+
+      if (impossible) continue;
+
+      const neededBig = BigInt(bu) + R_u - forcedSum;
+      if (neededBig < 0n || neededBig > BigInt(freeChildren.length)) {
+        continue;
+      }
+      const needed = Number(neededBig);
+
+      freeChildren.sort((a, b) => {
+        if (a.mc !== b.mc) return a.mc < b.mc ? -1 : 1;
         return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
       });
 
-      const batchSize = remainingSteps < BigInt(sorted.length) ? Number(remainingSteps) : sorted.length;
-      for (let i = 0; i < batchSize; i++) {
-        const item = sorted[i]!;
-        item.cell.scaledCents += stepDirection * BigInt(item.sign) * unit;
-        remainingSteps -= 1n;
+      let totalCost = baseCost;
+      for (let k = 0; k < freeChildren.length; k++) {
+        const fc = freeChildren[k]!;
+        const x = k < needed ? 1 : 0;
+        if (x === 1) {
+          totalCost += fc.mc;
+        }
+        const bVal: 0 | 1 = fc.sign === 1 ? (x as 0 | 1) : ((1 - x) as 0 | 1);
+        choiceMap.set(fc.idx, bVal);
       }
+
+      newCosts[bu] = totalCost;
+      newChoices[bu] = choiceMap;
+    }
+
+    dpCost[u] = newCosts;
+    dpChoice[u] = newChoices;
+  }
+
+  // Pick optimal root assignment
+  const r0 = dpCost[rootIdx]![0];
+  const r1 = dpCost[rootIdx]![1];
+  if (r0 === null && r1 === null) {
+    return null;
+  }
+  const bestRootB: 0 | 1 = r0 !== null && (r1 === null || r0 <= r1) ? 0 : 1;
+
+  // Reconstruct top-down
+  const result = new Int8Array(vars.length);
+  result[rootIdx] = bestRootB;
+  for (const eq of sortedTopDown) {
+    const u = varIndexByKey.get(cellKey(eq.target.row, eq.target.col))!;
+    const bu = result[u] as 0 | 1;
+    const chMap = dpChoice[u]![bu];
+    if (!chMap) return null;
+    for (const [cIdx, bVal] of chMap.entries()) {
+      result[cIdx] = bVal;
     }
   }
 
-  for (const item of unfixed) {
-    item.cell.fixed = true;
-  }
+  return result;
 }
 
 /**
- * Resolve 2D cross-tab residual mismatches when both row-axis and column-axis
- * equations constrain the same interior cells, using minimal-cost 1-unit transfers.
+ * Exact Branch-and-Bound solver with iterative bound/unit propagation for general
+ * non-tree components (2D cross-tabs, multi-level 2D grids, and overlapping shared-variable systems).
+ * Strictly enforces Y_i in [L_i, U_i] (0 sign flips, 0 broken zeros, < 1 unit deviation).
  */
-function reconcile2DCrossTab(
-  rowEqs: readonly ConcreteLinearEquation[],
-  colEqs: readonly ConcreteLinearEquation[],
-  working: Map<string, WorkingCell>,
-  factorNum: bigint,
-  factorDen: bigint
-): void {
-  // Build lookup: row -> column equations on that row
-  const colEqByRow = new Map<number, ConcreteLinearEquation[]>();
-  for (const ceq of colEqs) {
-    const r = ceq.target.row;
-    const list = colEqByRow.get(r) ?? [];
-    list.push(ceq);
-    colEqByRow.set(r, list);
+function solveGeneralBoundedComponent(
+  compEqs: readonly ConcreteLinearEquation[],
+  vars: readonly BoundedVar[],
+  varIndexByKey: Map<string, number>
+): Int8Array | null {
+  // Build compact list of free binary variables (where upper > lower)
+  const fullToFree = new Int32Array(vars.length).fill(-1);
+  const freeToFull: number[] = [];
+  for (let i = 0; i < vars.length; i++) {
+    if (vars[i]!.upper > vars[i]!.lower) {
+      fullToFree[i] = freeToFull.length;
+      freeToFull.push(i);
+    }
   }
 
-  // Sort row equations top-down so parent equations (e.g., Net Operating Income)
-  // finalize subtotal targets before child equations (e.g., Total Revenue / Total Expenses)
-  // transfer cents among their own leaf rows.
-  const sortedRowEqs = sortLinearEquationsTopDown(rowEqs);
+  const numFree = freeToFull.length;
+  const reducedEqs: ReducedEquation[] = [];
 
-  // Group row equations by their structural row-equation signature (targetRow + termRows)
-  // preserving top-down topological order via Map insertion order.
-  const rowGroups = new Map<string, ConcreteLinearEquation[]>();
-  for (const req of sortedRowEqs) {
-    const sig = `${req.target.row}=${req.terms.map((t) => `${t.sign}:${t.coord.row}`).join(",")}`;
-    const list = rowGroups.get(sig) ?? [];
-    list.push(req);
-    rowGroups.set(sig, list);
+  for (const eq of compEqs) {
+    const coeffMap = new Map<number, number>();
+    let lowerSum = 0n;
+
+    const tIdx = varIndexByKey.get(cellKey(eq.target.row, eq.target.col))!;
+    lowerSum -= vars[tIdx]!.lower;
+    const tFree = fullToFree[tIdx]!;
+    if (tFree !== -1) {
+      coeffMap.set(tFree, (coeffMap.get(tFree) ?? 0) - 1);
+    }
+
+    for (const t of eq.terms) {
+      const cIdx = varIndexByKey.get(cellKey(t.coord.row, t.coord.col))!;
+      lowerSum += t.sign === 1 ? vars[cIdx]!.lower : -vars[cIdx]!.lower;
+      const cFree = fullToFree[cIdx]!;
+      if (cFree !== -1) {
+        coeffMap.set(cFree, (coeffMap.get(cFree) ?? 0) + t.sign);
+      }
+    }
+
+    const varIndices: number[] = [];
+    const coeffs: number[] = [];
+    for (const [vIdx, coeff] of coeffMap.entries()) {
+      if (coeff !== 0) {
+        varIndices.push(vIdx);
+        coeffs.push(coeff);
+      }
+    }
+
+    const rhs = -lowerSum; // sum(coeffs * b) + lowerSum === 0  <=>  sum(coeffs * b) === -lowerSum
+    if (varIndices.length === 0) {
+      if (rhs !== 0n) {
+        return null; // Immediately infeasible (e.g. protected cell conflict P1-3)
+      }
+      continue;
+    }
+    reducedEqs.push({ varIndices, coeffs, rhs });
   }
 
-  const evalLinearDelta = (eq: ConcreteLinearEquation): bigint => {
-    const t = working.get(cellKey(eq.target.row, eq.target.col));
-    if (!t) return 0n;
-    let sum = 0n;
-    for (const term of eq.terms) {
-      const c = working.get(cellKey(term.coord.row, term.coord.col));
-      if (!c) continue;
-      sum += term.sign === 1 ? c.scaledCents : -c.scaledCents;
-    }
-    return t.scaledCents - sum;
-  };
+  if (numFree === 0 || reducedEqs.length === 0) {
+    return new Int8Array(vars.length);
+  }
 
-  for (const groupEqs of rowGroups.values()) {
-    // Only adjust leaf columns that participate as terms in a column equation
-    const colTermSet = new Set<number>();
-    for (const ceq of colEqs) {
-      for (const t of ceq.terms) {
-        colTermSet.add(t.coord.col);
+  // Adjacency: variable -> equations containing it
+  const varToEqs: number[][] = Array.from({ length: numFree }, () => []);
+  for (let ei = 0; ei < reducedEqs.length; ei++) {
+    for (const v of reducedEqs[ei]!.varIndices) {
+      varToEqs[v]!.push(ei);
+    }
+  }
+
+  const freeCosts = freeToFull.map((fullIdx) => vars[fullIdx]!.costDelta);
+
+  const assign = new Int8Array(numFree).fill(-1);
+  let bestAssign: Int8Array | null = null;
+  let bestCost = 0n;
+  let nodesVisited = 0;
+
+  // Propagate forced assignments; record trail for fast undo on backtrack
+  const propagate = (trail: number[], startEqs?: number[]): boolean => {
+    const inQueue = new Uint8Array(reducedEqs.length);
+    const queue: number[] = [];
+    if (startEqs) {
+      for (const ei of startEqs) {
+        if (!inQueue[ei]) {
+          inQueue[ei] = 1;
+          queue.push(ei);
+        }
+      }
+    } else {
+      for (let ei = 0; ei < reducedEqs.length; ei++) {
+        inQueue[ei] = 1;
+        queue.push(ei);
       }
     }
-    const leafColEqs = groupEqs.filter((eq) => colTermSet.has(eq.target.col));
-    if (leafColEqs.length < 2) continue;
 
-    // Iteratively transfer 1 unit from a surplus column to a deficit column on the lowest-cost term row
-    const maxIters = 1000;
-    for (let iter = 0; iter < maxIters; iter++) {
-      let plusEq: ConcreteLinearEquation | null = null;
-      let minusEq: ConcreteLinearEquation | null = null;
+    while (queue.length > 0) {
+      const ei = queue.shift()!;
+      inQueue[ei] = 0;
+      const eq = reducedEqs[ei]!;
 
-      for (const eq of leafColEqs) {
-        const d = evalLinearDelta(eq);
-        if (d > 0n && !plusEq) plusEq = eq;
-        if (d < 0n && !minusEq) minusEq = eq;
-      }
+      let currentSum = 0n;
+      let minRem = 0n;
+      let maxRem = 0n;
+      let unassignedCount = 0;
 
-      if (!plusEq || !minusEq) break;
-
-      const cPlus = plusEq.target.col;
-      const cMinus = minusEq.target.col;
-      const unit = working.get(cellKey(plusEq.target.row, cPlus))?.unitCents ?? 1n;
-
-      // Pick the term row r that preserves r's column equation (assuming same sign in colEq)
-      // and minimizes total rounding residual increase
-      let bestRow: { row: number; sign: 1 | -1; cost: bigint } | null = null;
-      for (const term of plusEq.terms) {
-        const r = term.coord.row;
-        const cellPlus = working.get(cellKey(r, cPlus));
-        const cellMinus = working.get(cellKey(r, cMinus));
-        if (!cellPlus || !cellMinus) continue;
-        if (cellPlus.originalCents === 0n && cellMinus.originalCents === 0n) continue;
-
-        const stepPlus = BigInt(term.sign) * unit;
-        const stepMinus = -BigInt(term.sign) * unit;
-
-        // Avoid zeroing a nonzero cell if alternatives exist
-        const newPlus = cellPlus.scaledCents + stepPlus;
-        const newMinus = cellMinus.scaledCents + stepMinus;
-        const zeroPenalty =
-          (cellPlus.originalCents !== 0n && newPlus === 0n ? 1_000_000_000n : 0n) +
-          (cellMinus.originalCents !== 0n && newMinus === 0n ? 1_000_000_000n : 0n);
-
-        // Residual error change (L1 in micro-cents)
-        const errPlusBefore = absBigInt(cellPlus.originalCents * factorNum - cellPlus.scaledCents * factorDen);
-        const errPlusAfter = absBigInt(cellPlus.originalCents * factorNum - newPlus * factorDen);
-        const errMinusBefore = absBigInt(cellMinus.originalCents * factorNum - cellMinus.scaledCents * factorDen);
-        const errMinusAfter = absBigInt(cellMinus.originalCents * factorNum - newMinus * factorDen);
-        const cost = errPlusAfter - errPlusBefore + (errMinusAfter - errMinusBefore) + zeroPenalty;
-
-        if (!bestRow || cost < bestRow.cost) {
-          bestRow = { row: r, sign: term.sign, cost };
+      for (let k = 0; k < eq.varIndices.length; k++) {
+        const v = eq.varIndices[k]!;
+        const c = BigInt(eq.coeffs[k]!);
+        const val = assign[v]!;
+        if (val === -1) {
+          unassignedCount += 1;
+          if (c > 0n) maxRem += c;
+          else minRem += c;
+        } else if (val === 1) {
+          currentSum += c;
         }
       }
 
-      if (!bestRow) break;
+      const needed = eq.rhs - currentSum;
+      if (needed < minRem || needed > maxRem) {
+        return false;
+      }
 
-      const cellPlus = working.get(cellKey(bestRow.row, cPlus))!;
-      const cellMinus = working.get(cellKey(bestRow.row, cMinus))!;
-      cellPlus.scaledCents += BigInt(bestRow.sign) * unit;
-      cellMinus.scaledCents -= BigInt(bestRow.sign) * unit;
+      if (unassignedCount > 0 && (needed === minRem || needed === maxRem)) {
+        const forceMax = needed === maxRem;
+        for (let k = 0; k < eq.varIndices.length; k++) {
+          const v = eq.varIndices[k]!;
+          if (assign[v] !== -1) continue;
+          const c = eq.coeffs[k]!;
+          const forcedVal: 0 | 1 = forceMax ? (c > 0 ? 1 : 0) : c > 0 ? 0 : 1;
+          assign[v] = forcedVal;
+          trail.push(v);
+          for (const nextEi of varToEqs[v]!) {
+            if (!inQueue[nextEi]) {
+              inQueue[nextEi] = 1;
+              queue.push(nextEi);
+            }
+          }
+        }
+      }
+    }
+
+    return true;
+  };
+
+  const undo = (trail: number[], savedLen: number) => {
+    while (trail.length > savedLen) {
+      const v = trail.pop()!;
+      assign[v] = -1;
+    }
+  };
+
+  const computeBounds = (): { currentCost: bigint; lowerBound: bigint } => {
+    let currentCost = 0n;
+    let lowerBound = 0n;
+    for (let v = 0; v < numFree; v++) {
+      const val = assign[v]!;
+      const c = freeCosts[v]!;
+      if (val === 1) {
+        currentCost += c;
+        lowerBound += c;
+      } else if (val === -1 && c < 0n) {
+        lowerBound += c;
+      }
+    }
+    return { currentCost, lowerBound };
+  };
+
+  const pickBranchVar = (): number => {
+    // MRV: pick unassigned variable from the equation with fewest unassigned vars
+    let bestEqMin = Infinity;
+    let bestVar = -1;
+    let bestDegree = -1;
+
+    for (let ei = 0; ei < reducedEqs.length; ei++) {
+      const eq = reducedEqs[ei]!;
+      let unCount = 0;
+      for (const v of eq.varIndices) {
+        if (assign[v] === -1) unCount += 1;
+      }
+      if (unCount === 0) continue;
+      if (unCount < bestEqMin) {
+        bestEqMin = unCount;
+        bestVar = -1;
+        bestDegree = -1;
+      }
+      if (unCount === bestEqMin) {
+        for (const v of eq.varIndices) {
+          if (assign[v] !== -1) continue;
+          const deg = varToEqs[v]!.length;
+          if (deg > bestDegree) {
+            bestDegree = deg;
+            bestVar = v;
+          }
+        }
+      }
+    }
+    return bestVar;
+  };
+
+  const trail: number[] = [];
+  if (!propagate(trail)) {
+    return null;
+  }
+
+  const dfs = (): void => {
+    nodesVisited += 1;
+    if (nodesVisited > MAX_SEARCH_NODES) {
+      return;
+    }
+
+    const { currentCost, lowerBound } = computeBounds();
+    if (bestAssign !== null && lowerBound >= bestCost) {
+      return;
+    }
+
+    const branchVar = pickBranchVar();
+    if (branchVar === -1) {
+      // All equation variables assigned; set any remaining unconstrained free vars optimally
+      let total = currentCost;
+      const snap = new Int8Array(assign);
+      for (let v = 0; v < numFree; v++) {
+        if (snap[v] === -1) {
+          if (freeCosts[v]! < 0n) {
+            snap[v] = 1;
+            total += freeCosts[v]!;
+          } else {
+            snap[v] = 0;
+          }
+        }
+      }
+      if (bestAssign === null || total < bestCost) {
+        bestCost = total;
+        bestAssign = snap;
+      }
+      return;
+    }
+
+    // Try L1-preferred value first
+    const firstVal: 0 | 1 = freeCosts[branchVar]! < 0n ? 1 : 0;
+    const secondVal: 0 | 1 = firstVal === 1 ? 0 : 1;
+
+    for (const val of [firstVal, secondVal] as const) {
+      const savedLen = trail.length;
+      assign[branchVar] = val;
+      trail.push(branchVar);
+      if (propagate(trail, varToEqs[branchVar]!)) {
+        dfs();
+      }
+      undo(trail, savedLen);
+      if (nodesVisited > MAX_SEARCH_NODES) {
+        return;
+      }
+    }
+  };
+
+  dfs();
+
+  if (!bestAssign) {
+    return null;
+  }
+
+  const fullResult = new Int8Array(vars.length);
+  for (let fv = 0; fv < numFree; fv++) {
+    fullResult[freeToFull[fv]!] = bestAssign[fv]!;
+  }
+  return fullResult;
+}
+
+/**
+ * Attempt to reconcile all balanced linear equations for a given rational factor.
+ * Guarantees zero sign flips, zero broken zeros, protected cells fixed at true value,
+ * and every cell within [floor(y*), ceil(y*)].
+ */
+function attemptReconciliation(
+  balancedLinearEqs: readonly ConcreteLinearEquation[],
+  working: Map<string, WorkingCell>,
+  originalRows: readonly (readonly string[])[],
+  factorNum: bigint,
+  factorDen: bigint
+): { feasible: boolean; failedComponents: string[] } {
+  const components = partitionComponents(balancedLinearEqs);
+  const failedComponents: string[] = [];
+
+  for (const comp of components) {
+    // Check component unit (promote to 1n if any working OR protected cell has non-zero cents)
+    let unitCents = 100n;
+    for (const eq of comp) {
+      const coords = [eq.target, ...eq.terms.map((t) => t.coord)];
+      for (const coord of coords) {
+        const w = working.get(cellKey(coord.row, coord.col));
+        if (w) {
+          if (w.unitCents === 1n || w.originalCents % 100n !== 0n) {
+            unitCents = 1n;
+          }
+        } else {
+          const parsed = parseEnUsMoney(originalRows[coord.row]?.[coord.col] ?? "");
+          if (parsed && (parsed.format.decimals === 2 || parsed.cents % 100n !== 0n)) {
+            unitCents = 1n;
+          }
+        }
+      }
+    }
+
+    if (unitCents === 1n) {
+      for (const eq of comp) {
+        const coords = [eq.target, ...eq.terms.map((t) => t.coord)];
+        for (const coord of coords) {
+          const w = working.get(cellKey(coord.row, coord.col));
+          if (w && w.unitCents !== 1n) {
+            w.unitCents = 1n;
+            w.format = { ...w.format, decimals: 2 };
+          }
+        }
+      }
+    }
+
+    // Detect single-axis cycles
+    const rowComp = comp.filter((e) => e.axis === "row");
+    const colComp = comp.filter((e) => e.axis === "column");
+    if (rowComp.length > 0) sortLinearEquationsTopDown(rowComp);
+    if (colComp.length > 0) sortLinearEquationsTopDown(colComp);
+
+    const { vars, varIndexByKey } = buildComponentBounds(
+      comp,
+      working,
+      originalRows,
+      unitCents,
+      factorNum,
+      factorDen
+    );
+
+    // Fast exact Tree DP when component is a pure tree; otherwise exact bounded B&B solver
+    let solution = solveTreeComponent(comp, vars, varIndexByKey);
+    if (solution === null) {
+      solution = solveGeneralBoundedComponent(comp, vars, varIndexByKey);
+    }
+
+    if (solution === null) {
+      failedComponents.push(comp.map((e) => e.id).join(", "));
+      continue;
+    }
+
+    // Apply exact bounded integer solution to working cells
+    for (let i = 0; i < vars.length; i++) {
+      const v = vars[i]!;
+      if (!v.cell) continue;
+      const units = solution[i] === 1 ? v.upper : v.lower;
+      v.cell.scaledCents = units * unitCents;
     }
   }
+
+  return {
+    feasible: failedComponents.length === 0,
+    failedComponents,
+  };
 }
 
 export function scaleFinancialTable(
@@ -281,13 +728,15 @@ export function scaleFinancialTable(
   const headers = hasHeaderRow && rowCount > 0 ? [...originalRows[0]!] : [];
   const rowLabels = originalRows.map((r) => r[labelColumn] ?? "");
 
-  // 1. Determine protected columns and protected rows
+  // 1. Determine protected columns & rows + detect header-vs-currency conflicts (P0-1)
   const includeColSet = new Set<number>();
   for (const ref of options.includeColumns ?? []) {
     includeColSet.add(resolveColIndex(ref, originalRows, hasHeaderRow));
   }
 
+  const explicitProtectedColSet = new Set<number>();
   const protectedColMap = new Map<number, ProtectedColumnInfo>();
+
   if (colCount > 0 && labelColumn >= 0 && labelColumn < colCount && !includeColSet.has(labelColumn)) {
     protectedColMap.set(labelColumn, {
       col: labelColumn,
@@ -298,6 +747,7 @@ export function scaleFinancialTable(
 
   for (const ref of options.protectedColumns ?? []) {
     const colIdx = resolveColIndex(ref, originalRows, hasHeaderRow);
+    explicitProtectedColSet.add(colIdx);
     protectedColMap.set(colIdx, {
       col: colIdx,
       header: headers[colIdx] ?? `Col ${colIdx}`,
@@ -305,73 +755,52 @@ export function scaleFinancialTable(
     });
   }
 
+  const warnings: string[] = [];
+  let hasCoverageConflict = false;
+
   if (hasHeaderRow) {
     for (let c = 0; c < colCount; c++) {
       if (includeColSet.has(c) || protectedColMap.has(c)) continue;
       const reason = detectProtectedHeaderReason(headers[c] ?? "");
       if (reason !== null) {
+        // Count explicit USD "$" cells inside this heuristic-protected column
+        let explicitDollarCount = 0;
+        for (let r = startRow; r < rowCount; r++) {
+          const parsed = parseEnUsMoney(originalRows[r]![c]!);
+          if (parsed && parsed.format.hasDollar) {
+            explicitDollarCount += 1;
+          }
+        }
         protectedColMap.set(c, {
           col: c,
           header: headers[c] ?? `Col ${c}`,
           reason,
         });
+        if (explicitDollarCount > 0) {
+          hasCoverageConflict = true;
+          warnings.push(
+            `COLUMN_CURRENCY_CONFLICT: Column "${headers[c] ?? `Col ${c}`}" (col ${c}) was protected by header rule (${reason}) but contains ${explicitDollarCount} explicit USD ($) value(s). Specify includeColumns or protectedColumns explicitly.`
+          );
+        }
       }
     }
   }
 
-  const protectedRowSet = new Set<number>();
+  const protectedRowMap = new Map<number, ProtectedRowInfo>();
   for (const ref of options.protectedRows ?? []) {
-    protectedRowSet.add(resolveRowIndex(ref, originalRows, hasHeaderRow, labelColumn));
+    const rowIdx = resolveRowIndex(ref, originalRows, hasHeaderRow, labelColumn);
+    protectedRowMap.set(rowIdx, {
+      row: rowIdx,
+      label: originalRows[rowIdx]?.[labelColumn] ?? "",
+      reason: "explicit_option",
+    });
   }
 
-  // 2. Generate CSPRNG rational scaling factor
-  const rational = generateScaleFactor({
-    minFactor: options.minFactor,
-    maxFactor: options.maxFactor,
-    excludeNearOne: options.excludeNearOne,
-    randomUnit: options.randomUnit,
-  });
-  const factorNum = rational.numerator;
-  const factorDen = rational.denominator;
-
-  // 3. Classify every cell and initialize working monetary cells
-  const working = new Map<string, WorkingCell>();
-  const scaledColSet = new Set<number>();
-  let protectedCellCount = 0;
-
-  for (let r = startRow; r < rowCount; r++) {
-    for (let c = 0; c < colCount; c++) {
-      const raw = originalRows[r]![c]!;
-      if (protectedColMap.has(c) || protectedRowSet.has(r)) {
-        protectedCellCount += 1;
-        continue;
-      }
-
-      const cls = classifyCell(raw);
-      if (cls.kind === "protected") {
-        protectedCellCount += 1;
-        continue;
-      }
-
-      const money: ParsedMoney = cls;
-      const unitCents = money.format.decimals === 0 ? 100n : 1n;
-      const scaledUnits = roundHalfAwayFromZero(money.cents * factorNum, factorDen * unitCents);
-      working.set(cellKey(r, c), {
-        row: r,
-        col: c,
-        originalRaw: raw,
-        originalCents: money.cents,
-        format: { ...money.format },
-        unitCents,
-        scaledCents: scaledUnits * unitCents,
-        fixed: false,
-      });
-      scaledColSet.add(c);
-    }
-  }
-
-  // 4. Expand & inspect original equations
+  // 2. Expand & validate ALL declared equations against original table (P0-2)
   const equations = options.equations ?? [];
+  if (!Array.isArray(equations)) {
+    throw new Error("INVALID_EQUATION: options.equations must be an array");
+  }
   const protectedColSet = new Set<number>(protectedColMap.keys());
   const concreteEquations = expandEquations(originalRows, equations, {
     hasHeaderRow,
@@ -379,114 +808,156 @@ export function scaleFinancialTable(
     protectedCols: protectedColSet,
   });
 
-  const warnings: string[] = [];
+  // Key original evaluations by unique concrete `uid` so duplicate column headers never overwrite (P1-7)
   const originalEvaluations = new Map<string, ReturnType<typeof evaluateConcreteEquation>>();
   const balancedLinearEqs: ConcreteLinearEquation[] = [];
 
   for (const eq of concreteEquations) {
     const origEv = evaluateConcreteEquation(originalRows, eq);
-    originalEvaluations.set(eq.id, origEv);
+    originalEvaluations.set(eq.uid, origEv);
 
-    if (eq.kind === "linear") {
-      if (!origEv.passed) {
-        const msg = `Input equation "${eq.id}" (${eq.targetLabel}) is unbalanced before scaling (original error: ${origEv.errorStr}).`;
-        if (options.strictInputBalance) {
-          throw new Error(`UNBALANCED_INPUT: ${msg}`);
-        }
-        warnings.push(msg);
-      } else {
-        balancedLinearEqs.push(eq);
+    if (!origEv.passed) {
+      const msg =
+        origEv.failureReason ??
+        `Input equation "${eq.id}" (${eq.targetLabel}) is unbalanced before scaling (original error: ${origEv.errorStr}).`;
+      if (options.strictInputBalance) {
+        throw new Error(`UNBALANCED_INPUT: ${msg}`);
       }
+      warnings.push(msg);
+    } else if (eq.kind === "linear") {
+      balancedLinearEqs.push(eq);
     }
   }
 
-  // 5. Harmonize decimal precision across connected equations (promote mixed 0/2 decimals to 2 decimals)
-  let changedPrecision = true;
-  while (changedPrecision) {
-    changedPrecision = false;
-    for (const eq of balancedLinearEqs) {
-      const cells: WorkingCell[] = [];
-      const t = working.get(cellKey(eq.target.row, eq.target.col));
-      if (t) cells.push(t);
-      for (const term of eq.terms) {
-        const c = working.get(cellKey(term.coord.row, term.coord.col));
-        if (c) cells.push(c);
-      }
-      const hasTwoDecimals = cells.some((c) => c.unitCents === 1n);
-      if (hasTwoDecimals) {
-        for (const c of cells) {
-          if (c.unitCents !== 1n) {
-            c.unitCents = 1n;
-            c.format = { ...c.format, decimals: 2 };
-            c.scaledCents = roundHalfAwayFromZero(c.originalCents * factorNum, factorDen);
-            changedPrecision = true;
+  // 3. Classify cells and run bounded reconciliation (retry factor up to 5 times if non-pinned and infeasible)
+  const isPinnedFactor =
+    Boolean(options.randomUnit) ||
+    (options.minFactor !== undefined &&
+      options.maxFactor !== undefined &&
+      options.minFactor === options.maxFactor);
+  const maxAttempts = isPinnedFactor ? 1 : 5;
+
+  let rational = generateScaleFactor({
+    minFactor: options.minFactor,
+    maxFactor: options.maxFactor,
+    excludeNearOne: options.excludeNearOne,
+    randomUnit: options.randomUnit,
+  });
+  let working = new Map<string, WorkingCell>();
+  let scaledColSet = new Set<number>();
+  let protectedCellCount = 0;
+  let residualMixedCount = 0;
+  let residualSciCount = 0;
+  let reconResult: { feasible: boolean; failedComponents: string[] } = {
+    feasible: true,
+    failedComponents: [],
+  };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0) {
+      rational = generateScaleFactor({
+        minFactor: options.minFactor,
+        maxFactor: options.maxFactor,
+        excludeNearOne: options.excludeNearOne,
+      });
+    }
+
+    const factorNum = rational.numerator;
+    const factorDen = rational.denominator;
+    working = new Map<string, WorkingCell>();
+    scaledColSet = new Set<number>();
+    protectedCellCount = 0;
+    residualMixedCount = 0;
+    residualSciCount = 0;
+
+    for (let r = startRow; r < rowCount; r++) {
+      for (let c = 0; c < colCount; c++) {
+        const raw = originalRows[r]![c]!;
+        if (protectedColMap.has(c) || protectedRowMap.has(r)) {
+          protectedCellCount += 1;
+          if (c !== labelColumn) {
+            const cls = classifyCell(raw);
+            if (cls.kind === "protected" && cls.reason === "mixed_text" && /\$|\d/.test(raw)) {
+              residualMixedCount += 1;
+            } else if (cls.kind === "protected" && cls.reason === "scientific_notation") {
+              residualSciCount += 1;
+            }
           }
+          continue;
         }
+
+        const cls = classifyCell(raw);
+        if (cls.kind === "protected") {
+          protectedCellCount += 1;
+          if (cls.reason === "mixed_text" && /\$|\d/.test(raw)) {
+            residualMixedCount += 1;
+          } else if (cls.reason === "scientific_notation") {
+            residualSciCount += 1;
+          }
+          continue;
+        }
+
+        const money: ParsedMoney = cls;
+        const unitCents = money.format.decimals === 0 ? 100n : 1n;
+        const scaledUnits = roundHalfAwayFromZero(money.cents * factorNum, factorDen * unitCents);
+        working.set(cellKey(r, c), {
+          row: r,
+          col: c,
+          originalRaw: raw,
+          originalCents: money.cents,
+          format: { ...money.format },
+          unitCents,
+          scaledCents: scaledUnits * unitCents,
+        });
+        scaledColSet.add(c);
       }
+    }
+
+    if (balancedLinearEqs.length > 0) {
+      reconResult = attemptReconciliation(
+        balancedLinearEqs,
+        working,
+        originalRows,
+        factorNum,
+        factorDen
+      );
+      if (reconResult.feasible) {
+        break;
+      }
+    } else {
+      reconResult = { feasible: true, failedComponents: [] };
+      break;
     }
   }
 
-  // 6. Reconcile all balanced linear equations to exact 0.00 error
-  const rowLinearEqs = balancedLinearEqs.filter((eq) => eq.axis === "row");
-  const colLinearEqs = balancedLinearEqs.filter((eq) => eq.axis === "column");
-
-  if (rowLinearEqs.length > 0 && colLinearEqs.length > 0) {
-    // 2D cross-tab strategy:
-    // (a) Identify root rows (targets of row equations that are not terms of another row eq)
-    const rowTermRows = new Set<number>();
-    for (const req of rowLinearEqs) {
-      for (const t of req.terms) rowTermRows.add(t.coord.row);
-    }
-    const rootRowSet = new Set<number>();
-    for (const req of rowLinearEqs) {
-      if (!rowTermRows.has(req.target.row)) {
-        rootRowSet.add(req.target.row);
-      }
-    }
-
-    // (b) Reconcile column equations on root rows first
-    const rootColEqs = sortLinearEquationsTopDown(
-      colLinearEqs.filter((ceq) => rootRowSet.has(ceq.target.row))
+  if (!reconResult.feasible) {
+    warnings.push(
+      `RECONCILIATION_INFEASIBLE: Could not reconcile equation component(s) [${reconResult.failedComponents.join(
+        "; "
+      )}] within zero-preserving, sign-preserving [floor, ceil] rounding bounds (check for protected terms inside equations or over-constrained factor).`
     );
-    for (const ceq of rootColEqs) {
-      reconcileEquationTerms(ceq, working, factorNum, factorDen);
-    }
-
-    // (c) Reconcile row equations in summary (target) columns first
-    const colTargetCols = new Set<number>(colLinearEqs.map((c) => c.target.col));
-    const summaryRowEqs = sortLinearEquationsTopDown(
-      rowLinearEqs.filter((req) => colTargetCols.has(req.target.col))
-    );
-    for (const req of summaryRowEqs) {
-      reconcileEquationTerms(req, working, factorNum, factorDen);
-    }
-
-    // (d) Reconcile remaining column equations row by row
-    const remainingColEqs = sortLinearEquationsTopDown(
-      colLinearEqs.filter((ceq) => !rootRowSet.has(ceq.target.row))
-    );
-    for (const ceq of remainingColEqs) {
-      reconcileEquationTerms(ceq, working, factorNum, factorDen);
-    }
-
-    // (e) Reconcile any unfixed leaf-column row equations and eliminate 2D cross-tab drift
-    const remainingRowEqs = sortLinearEquationsTopDown(
-      rowLinearEqs.filter((req) => !colTargetCols.has(req.target.col))
-    );
-    for (const req of remainingRowEqs) {
-      reconcileEquationTerms(req, working, factorNum, factorDen);
-    }
-
-    reconcile2DCrossTab(rowLinearEqs, colLinearEqs, working, factorNum, factorDen);
-  } else if (balancedLinearEqs.length > 0) {
-    // 1D / Multi-level Tree / Forest DAG strategy
-    const sorted = sortLinearEquationsTopDown(balancedLinearEqs);
-    for (const eq of sorted) {
-      reconcileEquationTerms(eq, working, factorNum, factorDen);
-    }
   }
 
-  // 7. Render scaled rows & construct SessionMap + collision index
+  if (residualMixedCount > 0) {
+    warnings.push(
+      `UNMASKED_MIXED_TEXT: ${residualMixedCount} mixed-text cell(s) containing embedded numbers or currency symbols were left unmasked.`
+    );
+  }
+  if (residualSciCount > 0) {
+    warnings.push(
+      `UNMASKED_SCIENTIFIC_NOTATION: ${residualSciCount} scientific-notation cell(s) were left unmasked.`
+    );
+  }
+  if (working.size === 0) {
+    warnings.push(
+      "NO_CELLS_SCALED: Zero monetary cells were scaled; output still contains original unmasked values."
+    );
+  }
+
+  const factorNum = rational.numerator;
+  const factorDen = rational.denominator;
+
+  // 4. Render scaled rows & construct SessionMap + collision index
   const scaledRows: string[][] = originalRows.map((r) => [...r]);
   const sessionCells: Record<string, SessionCellEntry> = {};
   const valueIndexMap = new Map<string, Map<string, { originalRaw: string; cells: string[] }>>();
@@ -549,24 +1020,24 @@ export function scaleFinancialTable(
         originalExamples: entries.map((e) => e.originalRaw),
       });
       warnings.push(
-        `Value collision detected at scaled amount ${scaledExamples[0]}: distinct originals [${entries
-          .map((e) => e.originalRaw)
-          .join(", ")}] mapped to the same scaled value. Value-based restoration will refuse silent overwrite.`
+        `VALUE_COLLISION: Scaled amount ${scaledExamples[0]} maps to ${entries.length} distinct original values. Value-based restoration will refuse silent overwrite.`
       );
     }
   }
 
-  // 8. Re-verify rendered output strings end-to-end so auditReport reflects actual serialized truth
+  // 5. Re-verify rendered output strings end-to-end so auditReport reflects actual serialized truth
   let maxAbsCents = 0n;
   let passedEqs = 0;
   let failedEqs = 0;
   const auditEquations: EquationAuditEntry[] = [];
 
   for (const eq of concreteEquations) {
-    const origEv = originalEvaluations.get(eq.id);
+    const origEv = originalEvaluations.get(eq.uid);
     const scaledEv = evaluateConcreteEquation(scaledRows, eq);
+    // An equation that was already broken on input cannot silently earn a green pass via rounding coincidence (P0-2)
+    const entryPassed = scaledEv.passed && (origEv ? origEv.passed : true);
 
-    if (scaledEv.passed) {
+    if (entryPassed) {
       passedEqs += 1;
     } else {
       failedEqs += 1;
@@ -591,7 +1062,7 @@ export function scaleFinancialTable(
       scaledExpected: scaledEv.expectedStr,
       scaledActual: scaledEv.actualStr,
       scaledError: scaledEv.errorStr,
-      passed: scaledEv.passed,
+      passed: entryPassed,
     });
   }
 
@@ -613,17 +1084,33 @@ export function scaleFinancialTable(
     rowLabels,
     scaledColumns: Array.from(scaledColSet).sort((a, b) => a - b),
     protectedColumns: Array.from(protectedColMap.values()).sort((a, b) => a.col - b.col),
+    protectedRows: Array.from(protectedRowMap.values()).sort((a, b) => a.row - b.row),
     cells: sessionCells,
     valueIndex,
     collisions,
   };
+
+  const residualUnmaskedCount = residualMixedCount + residualSciCount;
+  const strictPrivacyFailed = Boolean(options.strictPrivacy) && residualUnmaskedCount > 0;
+  const passed =
+    failedEqs === 0 &&
+    reconResult.feasible &&
+    !hasCoverageConflict &&
+    working.size > 0 &&
+    !strictPrivacyFailed;
+
+  const verificationStatus: VerificationStatus = !passed
+    ? "failed"
+    : auditEquations.length === 0
+      ? "unverified_no_equations"
+      : "verified";
 
   const auditReport: AuditReport = {
     schemaVersion: "1.0.0",
     tool: "balance-mask",
     locale: "en-US",
     generatedAt: nowIso,
-    passed: failedEqs === 0,
+    passed,
     summary: {
       totalEquations: auditEquations.length,
       passedEquations: passedEqs,
@@ -632,6 +1119,7 @@ export function scaleFinancialTable(
       scaledCellCount: working.size,
       protectedCellCount,
       collisionCount: collisions.length,
+      verificationStatus,
     },
     equations: auditEquations,
     warnings,
@@ -643,7 +1131,8 @@ export function scaleFinancialTable(
     auditReport,
   };
 
-  if (options.includePrivacyNote !== false) {
+  // Never attach privacyNote claiming equations & ratios are preserved when scaling or verification failed (P0-1, P1-2)
+  if (options.includePrivacyNote !== false && passed && working.size > 0) {
     result.privacyNote = DEFAULT_PRIVACY_NOTE;
   }
 
