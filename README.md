@@ -94,7 +94,7 @@ console.log(restored.restoredText);
 
 `balance-mask` ships a local-only `stdio` MCP server binary (`balance-mask-mcp`) with **0 network calls** and 3 tools:
 
-- `scale_financial_table` — masks a local `.csv`/`.tsv` file (`filePath`, requires `BALANCE_MASK_ALLOWED_DIR`) or inline table under strict privacy checks by default, stores `sessionMap` privately in local process memory, and returns **only** the masked table, sanitized audit report (with original values stripped), and an opaque `sessionId`. If balance or privacy checks fail, table output and `sessionId` are withheld (`isError: true`).
+- `scale_financial_table` — masks a local `.csv`/`.tsv` file (`filePath`, requires `BALANCE_MASK_ALLOWED_DIR`) or inline table under strict privacy checks by default, stores `sessionMap` privately in local process memory, and returns **only** the masked table, sanitized audit report (with original values stripped), and an opaque `sessionId`. Cells explicitly excluded via `protectedRows` or `protectedColumns` are left unmasked as requested by the caller. If balance or privacy checks fail, table output and `sessionId` are withheld (`isError: true`) and only allowlisted error codes, counts, and row/column indices are returned.
 - `verify_balance` — verifies declared `sum`, `diff`, and `ratio` equations on any table.
 - `restore_table` — restores masked tables or AI prose locally using `sessionId`.
 
@@ -102,7 +102,7 @@ console.log(restored.restoredText);
 
 - **Raw inputs**: Do not paste confidential tables directly into a cloud LLM chat prompt as inline tool arguments — the cloud model sees the prompt before the local MCP tool runs. Configure `BALANCE_MASK_ALLOWED_DIR` and pass `filePath` so the local server reads the `.csv`/`.tsv` file directly from disk via a single opened file descriptor.
 - **`restore_table` output boundary**: `restore_table` returns **real restored figures** to the calling MCP host. If your MCP host automatically feeds `restore_table` tool outputs back into a cloud LLM conversation, the cloud provider will see those restored numbers. Run restoration from a trusted local host script/CLI (or local-only workflow) rather than feeding restored values back to a remote model.
-- **Resource & session limits**: `filePath` reads are capped at `10 MiB`; inline inputs at `2 MiB`; normalized grids at `100,000` cells; single MCP responses at `4 MiB` (use `outputFormat: "csv"` or `"rows"` for compact payloads); local in-memory sessions are bounded to `256` entries and `16 MiB` cumulative estimated heap with **lazy** 30-minute TTL eviction on access/insert (not a background memory-zeroization timer).
+- **Resource & session limits**: `filePath` reads are capped at `10 MiB`; inline inputs at `2 MiB`; normalized grids at `100,000` cells; complete encoded JSON-RPC responses (including both `content` and `structuredContent`) at `4 MiB` verified before committing a session (use `outputFormat: "csv"` or `"rows"` for compact payloads); local in-memory sessions are bounded to `256` entries and `16 MiB` cumulative estimated heap with **lazy** 30-minute TTL eviction on access/insert (not a background memory-zeroization timer).
 
 ### MCP Client Configuration
 

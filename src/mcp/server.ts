@@ -11,7 +11,9 @@ import { extname, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
+  classifyCell,
   normalizeTableInput,
+  parseEnUsMoney,
   restoreTable,
   scaleFinancialTable,
   verifyBalance,
@@ -23,6 +25,7 @@ import {
   type TableInput,
 } from "../index.js";
 import { validateBalanceEquation } from "../core/equations.js";
+import { containsUnmaskedMonetarySignal } from "../core/scale.js";
 
 const SERVER_NAME = "balance-mask";
 const SERVER_VERSION = "0.1.0";
@@ -139,6 +142,10 @@ export class LocalSessionStore {
       if (oldestKey === undefined) break;
       this.deleteKey(oldestKey);
     }
+  }
+
+  canAccept(sessionMap: SessionMap): boolean {
+    return this.estimateBytes(sessionMap) <= this.maxTotalBytes;
   }
 
   put(sessionMap: SessionMap): string {
@@ -605,100 +612,173 @@ function extractWarningCodes(warnings: readonly string[]): string[] {
   return Array.from(codes);
 }
 
-/**
- * Sanitize internal exceptions so MCP responses NEVER leak original calculated errors
- * (e.g., "original error: 123.45"), raw cell values, or host filesystem paths (A7, B3).
- */
-function sanitizeCoreErrorForMcp(err: unknown): { error: string; message: string } {
-  if (err instanceof SanitizedMcpError) {
-    return { error: err.code, message: err.message };
-  }
-  const msg = err instanceof Error ? err.message : String(err);
-
-  if (msg.startsWith("UNBALANCED_INPUT:")) {
-    return {
-      error: "UNBALANCED_INPUT",
-      message:
-        "One or more declared balance equations failed verification on the input table before scaling.",
-    };
-  }
-  if (msg.startsWith("CYCLIC_EQUATIONS:")) {
-    return {
-      error: "CYCLIC_EQUATIONS",
-      message: "Circular dependency detected among declared balance equations.",
-    };
-  }
-  if (msg.startsWith("UNKNOWN_REFERENCE:")) {
-    return {
-      error: "UNKNOWN_REFERENCE",
-      message: "One or more equation or column/row references could not be resolved on this table.",
-    };
-  }
-  if (msg.startsWith("AMBIGUOUS_LABEL:")) {
-    return {
-      error: "AMBIGUOUS_LABEL",
-      message: "One or more row or column labels matched multiple entries.",
-    };
-  }
-  if (msg.startsWith("INVALID_EQUATION:")) {
-    return {
-      error: "INVALID_EQUATION",
-      message: "One or more balance equation definitions are invalid.",
-    };
-  }
-  if (msg.startsWith("GRID_LIMIT_EXCEEDED:")) {
-    return {
-      error: "GRID_LIMIT_EXCEEDED",
-      message: "Normalized table exceeds the maximum supported cell budget.",
-    };
-  }
-  if (msg.includes("CSPRNG unavailable")) {
-    return {
-      error: "CSPRNG_UNAVAILABLE",
-      message: "Cryptographic random generator is unavailable in this runtime.",
-    };
-  }
-  if (msg.startsWith("Malformed CSV:") || msg.startsWith("Malformed TSV:")) {
-    return {
-      error: "MALFORMED_TABLE_INPUT",
-      message: "Table input could not be parsed as valid RFC 4180 CSV or TSV.",
-    };
-  }
-  if (msg.startsWith("Invalid scale factor bounds") || msg.startsWith("No valid scale factor interval")) {
-    return {
-      error: "INVALID_FACTOR_BOUNDS",
-      message: "Scale factor bounds or excludeNearOne interval are invalid.",
-    };
-  }
-  return {
-    error: "INTERNAL_ERROR",
-    message: "Tool execution failed due to an internal validation or processing error.",
+export interface SanitizedMcpFailurePayload {
+  passed: false;
+  errorCode: string;
+  summary: {
+    totalEquations: number;
+    failedEquations: number;
+    warningCount: number;
+    warningCodes: string[];
+    affectedRowIndices: number[];
+    affectedColumnIndices: number[];
   };
 }
 
-function makeToolResult(payload: unknown, isError = false) {
-  const serialized = JSON.stringify(payload);
-  if (Buffer.byteLength(serialized, "utf8") > MAX_MCP_RESPONSE_BYTES) {
-    const errPayload = {
-      error: "RESPONSE_TOO_LARGE",
-      message: `Serialized response exceeds ${MAX_MCP_RESPONSE_BYTES} byte limit; specify outputFormat: "csv" or "rows" to reduce payload size.`,
-    };
-    return {
-      content: [{ type: "text", text: JSON.stringify(errPayload) }],
-      structuredContent: errPayload,
-      isError: true,
-    };
-  }
+function buildSanitizedFailurePayload(params: {
+  errorCode: string;
+  totalEquations?: number;
+  failedEquations?: number;
+  warningCodes?: string[];
+  warningCount?: number;
+  affectedRowIndices?: number[];
+  affectedColumnIndices?: number[];
+}): SanitizedMcpFailurePayload {
+  const warningCodes =
+    params.warningCodes && params.warningCodes.length > 0
+      ? params.warningCodes
+      : [params.errorCode];
   return {
+    passed: false,
+    errorCode: params.errorCode,
+    summary: {
+      totalEquations: params.totalEquations ?? 0,
+      failedEquations: params.failedEquations ?? 0,
+      warningCount: params.warningCount ?? warningCodes.length,
+      warningCodes,
+      affectedRowIndices: params.affectedRowIndices ?? [],
+      affectedColumnIndices: params.affectedColumnIndices ?? [],
+    },
+  };
+}
+
+function collectAffectedFailureIndices(
+  normalizedRows: readonly (readonly string[])[],
+  sessionMap: SessionMap
+): { affectedRowIndices: number[]; affectedColumnIndices: number[] } {
+  const rowSet = new Set<number>();
+  const colSet = new Set<number>();
+  const rowCount = normalizedRows.length;
+  const colCount = normalizedRows[0]?.length ?? 0;
+  const startRow = sessionMap.hasHeaderRow ? 1 : 0;
+
+  if (sessionMap.hasHeaderRow && rowCount > 0) {
+    for (let c = 0; c < colCount; c++) {
+      if (containsUnmaskedMonetarySignal(normalizedRows[0]?.[c] ?? "")) {
+        rowSet.add(0);
+        colSet.add(c);
+      }
+    }
+  }
+
+  const labelCol = sessionMap.labelColumn;
+  if (colCount > 0 && labelCol >= 0 && labelCol < colCount) {
+    for (let r = startRow; r < rowCount; r++) {
+      if (containsUnmaskedMonetarySignal(normalizedRows[r]?.[labelCol] ?? "")) {
+        rowSet.add(r);
+        colSet.add(labelCol);
+      }
+    }
+  }
+
+  for (const pc of sessionMap.protectedColumns) {
+    if (pc.reason === "label_column" || pc.reason === "explicit_option") continue;
+    for (let r = startRow; r < rowCount; r++) {
+      const parsed = parseEnUsMoney(normalizedRows[r]?.[pc.col] ?? "");
+      if (parsed && parsed.format.hasDollar) {
+        rowSet.add(r);
+        colSet.add(pc.col);
+      }
+    }
+  }
+
+  for (let r = startRow; r < rowCount; r++) {
+    for (let c = 0; c < colCount; c++) {
+      if (c === labelCol) continue;
+      const raw = normalizedRows[r]?.[c] ?? "";
+      const cls = classifyCell(raw);
+      if (
+        cls.kind === "protected" &&
+        (cls.reason === "scientific_notation" ||
+          (cls.reason === "mixed_text" && (containsUnmaskedMonetarySignal(raw) || /\$|\d/.test(raw))))
+      ) {
+        rowSet.add(r);
+        colSet.add(c);
+      }
+    }
+  }
+
+  return {
+    affectedRowIndices: Array.from(rowSet).sort((a, b) => a - b),
+    affectedColumnIndices: Array.from(colSet).sort((a, b) => a - b),
+  };
+}
+
+/**
+ * Sanitize internal exceptions into strictly allowlisted error codes with ZERO
+ * original numbers, cell contents, factor literals, or host filesystem paths (A7, B3).
+ */
+function sanitizeCoreErrorCodeForMcp(err: unknown): string {
+  if (err instanceof SanitizedMcpError) {
+    return err.code;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+
+  if (msg.startsWith("UNBALANCED_INPUT:")) return "UNBALANCED_INPUT";
+  if (msg.startsWith("CYCLIC_EQUATIONS:")) return "CYCLIC_EQUATIONS";
+  if (msg.startsWith("UNKNOWN_REFERENCE:")) return "UNKNOWN_REFERENCE";
+  if (msg.startsWith("AMBIGUOUS_LABEL:")) return "AMBIGUOUS_LABEL";
+  if (msg.startsWith("INVALID_EQUATION:")) return "INVALID_EQUATION";
+  if (msg.startsWith("GRID_LIMIT_EXCEEDED:")) return "GRID_LIMIT_EXCEEDED";
+  if (msg.includes("CSPRNG unavailable")) return "CSPRNG_UNAVAILABLE";
+  if (msg.startsWith("Malformed CSV:") || msg.startsWith("Malformed TSV:")) {
+    return "MALFORMED_TABLE_INPUT";
+  }
+  if (msg.startsWith("Invalid scale factor bounds") || msg.startsWith("No valid scale factor interval")) {
+    return "INVALID_FACTOR_BOUNDS";
+  }
+  return "INTERNAL_ERROR";
+}
+
+function encodeToolResponse(
+  id: string | number | null,
+  payload: unknown,
+  isError = false
+): { response: JsonRpcSuccess; wireBytes: number } {
+  const result = {
     content: [
       {
         type: "text",
-        text: serialized,
+        text: JSON.stringify(payload),
       },
     ],
     structuredContent: payload,
     isError,
   };
+  const response: JsonRpcSuccess = {
+    jsonrpc: "2.0",
+    id,
+    result,
+  };
+  const wireBytes = Buffer.byteLength(`${JSON.stringify(response)}\n`, "utf8");
+  return { response, wireBytes };
+}
+
+function makeWireBudgetedResponse(
+  id: string | number | null,
+  payload: unknown,
+  isError = false
+): JsonRpcSuccess {
+  const encoded = encodeToolResponse(id, payload, isError);
+  if (encoded.wireBytes > MAX_MCP_RESPONSE_BYTES) {
+    const errPayload = buildSanitizedFailurePayload({
+      errorCode: "RESPONSE_TOO_LARGE",
+      warningCodes: ["RESPONSE_TOO_LARGE"],
+      warningCount: 1,
+    });
+    return encodeToolResponse(id, errPayload, true).response;
+  }
+  return encoded.response;
 }
 
 const SCALE_ALLOWED_KEYS = new Set([
@@ -971,8 +1051,8 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
             const isIdentityFactor =
               scaled.sessionMap.factorNumerator === scaled.sessionMap.factorDenominator;
 
-            // A7: Outbound privacy/verification gate — withhold scaledTable & sessionId whenever
-            // verification fails or unmasked originals / 1x identity factor are detected
+            // A7: Strict allowlisted outbound privacy/verification gate — ZERO input strings,
+            // ZERO original/scaled error numbers, ZERO factor literals, ZERO scaledTable/sessionId
             if (
               !scaled.auditReport.passed ||
               scaled.auditReport.summary.scaledCellCount === 0 ||
@@ -983,22 +1063,33 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
               if (isIdentityFactor && !warningCodes.includes("IDENTITY_FACTOR_BLOCKED")) {
                 warningCodes.push("IDENTITY_FACTOR_BLOCKED");
               }
-              const withheldPayload = {
-                error: "SCALE_PRIVACY_OR_BALANCE_FAILED",
-                message:
-                  "Masking did not pass balance or privacy verification; table output and sessionId were withheld to prevent exposing unmasked values.",
+              const { affectedRowIndices, affectedColumnIndices } = collectAffectedFailureIndices(
+                normalizedRows,
+                scaled.sessionMap
+              );
+              const withheldPayload = buildSanitizedFailurePayload({
+                errorCode: "SCALE_PRIVACY_OR_BALANCE_FAILED",
+                totalEquations: sanitizedAuditReport.summary.totalEquations,
+                failedEquations: sanitizedAuditReport.summary.failedEquations,
+                warningCount: sanitizedAuditReport.warnings.length || warningCodes.length,
                 warningCodes,
-                auditReport: sanitizedAuditReport,
-              };
-              return {
-                jsonrpc: "2.0",
-                id,
-                result: makeToolResult(withheldPayload, true),
-              };
+                affectedRowIndices,
+                affectedColumnIndices,
+              });
+              return makeWireBudgetedResponse(id, withheldPayload, true);
             }
 
-            // Store full SessionMap strictly in local private memory; return ONLY opaque sessionId + sanitized output (P0-7)
-            const sessionId = sessionStore.put(scaled.sessionMap);
+            // B4: Verify session memory budget AND exact final encoded JSON-RPC wire line size (<= 4 MiB)
+            // BEFORE committing the session into LocalSessionStore so rejected calls leave store untouched!
+            if (!sessionStore.canAccept(scaled.sessionMap)) {
+              const memPayload = buildSanitizedFailurePayload({
+                errorCode: "SESSION_MEMORY_LIMIT",
+                warningCodes: ["SESSION_MEMORY_LIMIT"],
+                warningCount: 1,
+              });
+              return makeWireBudgetedResponse(id, memPayload, true);
+            }
+
             const formattedOutput =
               outputFormat === "all"
                 ? scaled.scaledTable
@@ -1008,23 +1099,34 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
                     ? { csv: scaled.scaledTable.csv }
                     : { tsv: scaled.scaledTable.tsv };
 
-            const safePayload: {
-              sessionId: string;
-              scaledTable: typeof formattedOutput;
-              auditReport: AuditReport;
-              privacyNote?: string;
-            } = {
+            const probePayload = {
+              sessionId: "bm_sess_00000000000000000000000000000000",
+              scaledTable: formattedOutput,
+              auditReport: sanitizedAuditReport,
+              ...(scaled.privacyNote ? { privacyNote: scaled.privacyNote } : {}),
+            };
+            const probeEncoded = encodeToolResponse(id, probePayload, false);
+            if (probeEncoded.wireBytes > MAX_MCP_RESPONSE_BYTES) {
+              const tooLargePayload = buildSanitizedFailurePayload({
+                errorCode: "RESPONSE_TOO_LARGE",
+                totalEquations: sanitizedAuditReport.summary.totalEquations,
+                failedEquations: sanitizedAuditReport.summary.failedEquations,
+                warningCodes: ["RESPONSE_TOO_LARGE"],
+                warningCount: 1,
+              });
+              return makeWireBudgetedResponse(id, tooLargePayload, true);
+            }
+
+            // Wire budget verified -> NOW commit session to local private store
+            const sessionId = sessionStore.put(scaled.sessionMap);
+            const safePayload = {
               sessionId,
               scaledTable: formattedOutput,
               auditReport: sanitizedAuditReport,
               ...(scaled.privacyNote ? { privacyNote: scaled.privacyNote } : {}),
             };
 
-            return {
-              jsonrpc: "2.0",
-              id,
-              result: makeToolResult(safePayload, false),
-            };
+            return makeWireBudgetedResponse(id, safePayload, false);
           }
 
           if (toolName === "verify_balance") {
@@ -1055,11 +1157,7 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
               hasHeaderRow: args.hasHeaderRow as boolean | undefined,
               labelColumn: effectiveLabelCol,
             });
-            return {
-              jsonrpc: "2.0",
-              id,
-              result: makeToolResult(verified, false),
-            };
+            return makeWireBudgetedResponse(id, verified, false);
           }
 
           if (toolName === "restore_table") {
@@ -1103,11 +1201,7 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
                     },
                   ],
                 };
-                return {
-                  jsonrpc: "2.0",
-                  id,
-                  result: makeToolResult(missingPayload, true),
-                };
+                return makeWireBudgetedResponse(id, missingPayload, true);
               }
               resolvedSessionMap = stored;
             } else {
@@ -1157,11 +1251,7 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
             };
 
             const restored = restoreTable(restoreInput, resolvedSessionMap, restoreOptions);
-            return {
-              jsonrpc: "2.0",
-              id,
-              result: makeToolResult(restored, restored.aborted),
-            };
+            return makeWireBudgetedResponse(id, restored, restored.aborted);
           }
 
           return {
@@ -1177,12 +1267,14 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
               error: { code: -32602, message: err.message },
             };
           }
-          // A7 & B3: Always return strictly sanitized error codes with zero original values or host paths
-          return {
-            jsonrpc: "2.0",
-            id,
-            result: makeToolResult(sanitizeCoreErrorForMcp(err), true),
-          };
+          // A7 & B3: Strictly allowlisted failure payload with zero original values, zero factor literals, zero host paths
+          const errorCode = sanitizeCoreErrorCodeForMcp(err);
+          const errPayload = buildSanitizedFailurePayload({
+            errorCode,
+            warningCodes: [errorCode],
+            warningCount: 1,
+          });
+          return makeWireBudgetedResponse(id, errPayload, true);
         }
       }
 
@@ -1226,7 +1318,21 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
           responses.push(res);
         }
       }
-      return responses.length > 0 ? responses : null;
+      if (responses.length === 0) {
+        return null;
+      }
+      const batchWireBytes = Buffer.byteLength(`${JSON.stringify(responses)}\n`, "utf8");
+      if (batchWireBytes > MAX_MCP_RESPONSE_BYTES) {
+        return {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32000,
+            message: "Encoded JSON-RPC batch response exceeds 4 MiB wire budget",
+          },
+        };
+      }
+      return responses;
     }
 
     return handleMessage(parsed);

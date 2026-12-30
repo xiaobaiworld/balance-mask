@@ -111,7 +111,7 @@ This document records the core architectural, mathematical, and safety decisions
   1. Depend on `@modelcontextprotocol/sdk` and return `sessionMap` to clients.
   2. Keep zero-dependency `stdio` JSON-RPC 2.0 server (`src/mcp/server.ts`), store `sessionMap` exclusively inside an in-process private `LocalSessionStore` (TTL + max-entry eviction) keyed by a 128-bit CSPRNG `sessionId`, return only masked tables + sanitized audit reports (zero original values or factors), support direct local disk `.csv`/`.tsv` reads via `filePath` (with extension, regular-file, size, and optional `BALANCE_MASK_ALLOWED_DIR` checks), enforce strict per-tool argument schemas (`-32602` on unknown keys / invalid types / multiple table inputs), and support JSON-RPC 2.0 batches on `2025-03-26`/`2024-11-05` while rejecting them on `2025-06-18`.
 - **Decision**: **Option 2**.
-- **Rationale**: Keeps runtime `dependencies` at `0` and zero network imports (`node:fs`, `node:path`, `node:readline`, `node:url` only), eliminates original-value leakage from MCP tool outputs, and keeps packed npm tarball size compact (`~54 kB`, enforced under a `64 KiB` CI budget via `npm run pack:check`).
+- **Rationale**: Keeps runtime `dependencies` at `0` and zero network imports (`node:fs`, `node:path`, `node:readline`, `node:url` only), eliminates original-value leakage from MCP tool outputs, and keeps packed npm tarball size compact (`~56 kB`, enforced under a `64 KiB` CI budget via `npm run pack:check`).
 - **Reopen Trigger**: If persistent cross-process encrypted session storage or MCP resources/subscriptions are required in a future wave.
 
 ---
@@ -142,12 +142,26 @@ This document records the core architectural, mathematical, and safety decisions
 
 ---
 
-## DD-010: Restricted Single-Handle `filePath` & Explicit Resource/Memory Budgets (R2 Audit B3, B4)
+## DD-010: Restricted Single-Handle `filePath` & Explicit Resource/Memory Budgets (R2/R3 Audit B3, B4)
 
 - **Date**: 2026-12-30
 - **Status**: Accepted & Verified
-- **Problem**: Allowing `filePath` without an explicit directory allowlist broadens local disk read scope; checking `stat` separately from reading leaves a TOCTOU gap; ragged grids and repeated large MCP calls can amplify memory usage.
+- **Problem**: Allowing `filePath` without an explicit directory allowlist broadens local disk read scope; checking `stat` separately from reading leaves a TOCTOU gap; ragged grids and dual-channel (`content` + `structuredContent`) JSON-RPC responses can exceed wire limits or leave orphan sessions when rejected.
 - **Decision**:
-  1. Require `BALANCE_MASK_ALLOWED_DIR` to enable MCP `filePath`; resolve real paths, enforce allowlist + resolved `.csv`/`.tsv` extension, and open a single read-only file descriptor (`openSync` → `fstatSync` → `readSync` → `closeSync`) capped at `10 MiB`, never echoing host paths on error.
-  2. Cap normalized tables at `100,000` cells before padding, inline MCP inputs at `2 MiB`, MCP responses at `4 MiB` (with compact JSON serialization and optional `outputFormat`), and `LocalSessionStore` at `256` entries AND `16 MiB` cumulative estimated heap (LRU eviction + lazy 30-minute TTL).
+  1. Require `BALANCE_MASK_ALLOWED_DIR` to enable MCP `filePath`; fast-reject non-`.csv`/`.tsv` paths, resolve real paths, enforce allowlist + resolved `.csv`/`.tsv` extension, and open a single read-only file descriptor (`openSync` → `fstatSync` → `readSync` → `closeSync`) capped at `10 MiB`, never echoing host paths on error.
+  2. Cap normalized tables at `100,000` cells before padding, inline MCP inputs at `2 MiB`, complete encoded JSON-RPC wire lines (including both channels and JSON escaping) at `4 MiB` checked **before** committing to `LocalSessionStore`, and `LocalSessionStore` at `256` entries AND `16 MiB` cumulative estimated heap (LRU eviction + lazy 30-minute TTL).
 - **Reopen Trigger**: If streaming large-table workflows (>100k cells) are added in a future wave.
+
+---
+
+## DD-011: Strict MCP Failure Allowlist, Per-Row Cell Fingerprints & Coordinate-Bound Year Semantics (R3 Audit A1, A2, A5, A6, A7, B2)
+
+- **Date**: 2026-12-30
+- **Status**: Accepted & Verified
+- **Problem**: R3 audit identified remaining edge leaks and mis-writes: negative/paren currency & scientific notation in row labels; failure `auditReport` targets/errors/warnings carrying raw table strings or differences in MCP failures; column-wide fingerprint exclusion breaking mixed columns; edited protected-row metadata downgrading a protected row to writable; Unicode NBSP before `%`/`x` and non-USD ISO codes (`EUR 10.00`); and column-wide `allowYearLike` corrupting real years (`2000`/`2026`) in the same column as scaled integers.
+- **Decision**:
+  1. **MCP Failure Allowlist (A7)**: Any MCP `scale_financial_table` failure returns strictly `{ passed: false, errorCode, summary: { totalEquations, failedEquations, warningCount, warningCodes, affectedRowIndices, affectedColumnIndices } }` — zero table strings, zero error numbers, zero factor literals, zero `scaledTable`/`sessionId`.
+  2. **Per-Row Unscaled Cell Fingerprints & Protected Row Guard (A5)**: Record exact `[col, raw]` pairs for all unscaled cells per row (works even in mixed columns) and require every recorded protected row to uniquely match its fingerprint during value restore (`PROTECTED_ROW_IDENTITY_MISMATCH` on edit/missing/ambiguity).
+  3. **Coordinate-Only `allowYearLike` (B2)**: Bind `allowYearLike` exclusively to registered scaled coordinates (and pass `knownMonetaryCells` to scaled equation verification); abort with `VALUE_COLLISION` in value mode whenever a scaled year-like value collides with an unscaled year in the same table.
+  4. **Lexer & Header/Label Scan (A1, A2, A6)**: Unify negative/paren currency and scientific notation scanning across headers/labels/notes; include explicit error target tokens (`ERROR`, `#DIV/0!`, etc.) in implicit column-axis equations; support full Unicode horizontal whitespace before `%`/`x` and non-USD ISO currency prefixes (`EUR`, `GBP`, `JPY`, `CHF`, `CNY`, etc.).
+- **Reopen Trigger**: Only if multi-locale currency support is explicitly added in a future wave.

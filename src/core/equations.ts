@@ -70,6 +70,9 @@ export function cellKey(row: number, col: number): string {
   return `${row}:${col}`;
 }
 
+const EXPLICIT_ERROR_TOKEN_RE =
+  /^(?:error|err|nan|#error!|#div\/0!|#ref!|#value!|#name\?|#n\/a|#num!|#null!)$/i;
+
 function isValidRef(ref: unknown): ref is number | string {
   return (typeof ref === "number" && Number.isInteger(ref) && ref >= 0) || typeof ref === "string";
 }
@@ -497,8 +500,9 @@ export function expandEquations(
           const hasOperands =
             parseEnUsMoney(rows[row]?.[numCol] ?? "") !== null ||
             parseEnUsMoney(rows[row]?.[denCol] ?? "") !== null;
-          // Never skip a row whose numerator/denominator has monetary values even if target is "ERROR"/invalid (A2)
-          if (!isExplicit && !parsePercentage(targetRaw) && !hasOperands) {
+          const hasExplicitErrorTarget = EXPLICIT_ERROR_TOKEN_RE.test(targetRaw.trim());
+          // Never skip a row whose numerator/denominator has monetary values OR whose target is an explicit error token (A2)
+          if (!isExplicit && !parsePercentage(targetRaw) && !hasOperands && !hasExplicitErrorTarget) {
             continue;
           }
           concrete.push({
@@ -534,7 +538,8 @@ export function expandEquations(
               ];
 
         const anyTermMoney = termCols.some((c) => parseEnUsMoney(rows[row]?.[c] ?? "") !== null);
-        if (!isExplicit && !parseEnUsMoney(targetRaw) && !anyTermMoney) {
+        const hasExplicitErrorTarget = EXPLICIT_ERROR_TOKEN_RE.test(targetRaw.trim());
+        if (!isExplicit && !parseEnUsMoney(targetRaw) && !anyTermMoney && !hasExplicitErrorTarget) {
           continue;
         }
 
@@ -606,8 +611,11 @@ export interface EvaluatedEquation {
   failureReason?: string;
 }
 
-function readCellCentsForEquation(raw: string): { cents: bigint; valid: boolean } {
-  const money = parseEnUsMoney(raw);
+function readCellCentsForEquation(
+  raw: string,
+  allowYearLike: boolean
+): { cents: bigint; valid: boolean } {
+  const money = parseEnUsMoney(raw, { allowYearLike });
   if (money) {
     return { cents: money.cents, valid: true };
   }
@@ -620,7 +628,8 @@ function readCellCentsForEquation(raw: string): { cents: bigint; valid: boolean 
 
 export function evaluateConcreteEquation(
   rows: readonly (readonly string[])[],
-  eq: ConcreteEquation
+  eq: ConcreteEquation,
+  knownMonetaryCells?: ReadonlySet<string>
 ): EvaluatedEquation {
   if (eq.kind === "unmatched") {
     return {
@@ -640,7 +649,8 @@ export function evaluateConcreteEquation(
 
   if (eq.kind === "linear") {
     const targetRaw = rows[eq.target.row]?.[eq.target.col] ?? "";
-    const targetMoney = parseEnUsMoney(targetRaw);
+    const targetAllowYear = knownMonetaryCells?.has(cellKey(eq.target.row, eq.target.col)) ?? false;
+    const targetMoney = parseEnUsMoney(targetRaw, { allowYearLike: targetAllowYear });
     if (!targetMoney) {
       return {
         uid: eq.uid,
@@ -661,7 +671,8 @@ export function evaluateConcreteEquation(
     let expectedCents = 0n;
     for (const term of eq.terms) {
       const termRaw = rows[term.coord.row]?.[term.coord.col] ?? "";
-      const parsed = readCellCentsForEquation(termRaw);
+      const termAllowYear = knownMonetaryCells?.has(cellKey(term.coord.row, term.coord.col)) ?? false;
+      const parsed = readCellCentsForEquation(termRaw, termAllowYear);
       if (!parsed.valid) {
         return {
           uid: eq.uid,
@@ -703,8 +714,10 @@ export function evaluateConcreteEquation(
   const denRaw = rows[eq.denominator.row]?.[eq.denominator.col] ?? "";
 
   const targetPct = parsePercentage(targetRaw);
-  const numMoney = parseEnUsMoney(numRaw);
-  const denMoney = parseEnUsMoney(denRaw);
+  const numAllowYear = knownMonetaryCells?.has(cellKey(eq.numerator.row, eq.numerator.col)) ?? false;
+  const denAllowYear = knownMonetaryCells?.has(cellKey(eq.denominator.row, eq.denominator.col)) ?? false;
+  const numMoney = parseEnUsMoney(numRaw, { allowYearLike: numAllowYear });
+  const denMoney = parseEnUsMoney(denRaw, { allowYearLike: denAllowYear });
 
   if (!targetPct || !numMoney || !denMoney || denMoney.cents === 0n) {
     return {

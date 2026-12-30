@@ -26,6 +26,7 @@ export type {
   AuditReport,
   AuditReportSummary,
   BalanceEquation,
+  CellFingerprintEntry,
   ClassifiedCell,
   ColRef,
   DiffEquation,

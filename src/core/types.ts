@@ -154,10 +154,12 @@ export interface ProtectedColumnInfo {
   reason: string;
 }
 
+export type CellFingerprintEntry = [col: number, raw: string];
+
 export interface ProtectedRowInfo {
   row: number;
   label: string;
-  fingerprint: string[];
+  fingerprint: CellFingerprintEntry[];
   reason: string;
 }
 
@@ -174,8 +176,7 @@ export interface SessionMap {
   colCount: number;
   headers: string[];
   rowLabels: string[];
-  fingerprintColumns: number[];
-  rowFingerprints: string[][];
+  rowFingerprints: CellFingerprintEntry[][];
   scaledColumns: number[];
   protectedColumns: ProtectedColumnInfo[];
   protectedRows: ProtectedRowInfo[];
@@ -254,6 +255,7 @@ export type RestoreConflictCode =
   | "CELL_MISMATCH"
   | "HEADER_MISMATCH"
   | "ROW_IDENTITY_MISMATCH"
+  | "PROTECTED_ROW_IDENTITY_MISMATCH"
   | "DIMENSION_MISMATCH"
   | "UNMAPPED_VALUE"
   | "PRECISION_LOSS";

@@ -22,6 +22,7 @@ import {
 import { generateScaleFactor } from "./random.js";
 import type {
   AuditReport,
+  CellFingerprintEntry,
   EquationAuditEntry,
   MoneyFormat,
   ParsedMoney,
@@ -42,12 +43,20 @@ export const DEFAULT_PRIVACY_NOTE = [
   "[Do not reformat, round, or infer original values; all ratios and balance equations remain preserved.]",
 ].join("\n");
 
-const EMBEDDED_CURRENCY_RE = /\$\s*\d|\(\s*\$\s*\d|\bUSD\s*\$?\s*\d/i;
+// Unified negative/paren currency and scientific notation detectors for header/label/notes scanning (A1)
+const EMBEDDED_CURRENCY_RE =
+  /(?:[+-]\s*)?\$\s*(?:[+-]\s*|\(\s*)?\d|\(\s*\$\s*\d|\bUSD\s*\$?\s*(?:[+-]\s*|\(\s*)?\d/i;
+const EMBEDDED_SCIENTIFIC_RE =
+  /(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?[eE][+-]?\d+(?![A-Za-z0-9_])/;
 
-function containsUnmaskedMonetarySignal(raw: string): boolean {
+export function containsUnmaskedMonetarySignal(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  return parseEnUsMoney(trimmed) !== null || EMBEDDED_CURRENCY_RE.test(trimmed);
+  return (
+    parseEnUsMoney(trimmed) !== null ||
+    EMBEDDED_CURRENCY_RE.test(trimmed) ||
+    EMBEDDED_SCIENTIFIC_RE.test(trimmed)
+  );
 }
 
 interface WorkingCell {
@@ -909,10 +918,17 @@ export function scaleFinancialTable(
           protectedCellCount += 1;
           if (c !== labelColumn) {
             const cls = classifyCell(raw);
-            if (cls.kind === "protected" && cls.reason === "mixed_text" && /\$|\d/.test(raw)) {
-              residualMixedCount += 1;
-            } else if (cls.kind === "protected" && cls.reason === "scientific_notation") {
+            if (
+              cls.kind === "protected" &&
+              (cls.reason === "scientific_notation" || EMBEDDED_SCIENTIFIC_RE.test(raw))
+            ) {
               residualSciCount += 1;
+            } else if (
+              cls.kind === "protected" &&
+              cls.reason === "mixed_text" &&
+              (containsUnmaskedMonetarySignal(raw) || /\$|\d/.test(raw))
+            ) {
+              residualMixedCount += 1;
             }
           }
           continue;
@@ -921,10 +937,14 @@ export function scaleFinancialTable(
         const cls = classifyCell(raw);
         if (cls.kind === "protected") {
           protectedCellCount += 1;
-          if (cls.reason === "mixed_text" && /\$|\d/.test(raw)) {
-            residualMixedCount += 1;
-          } else if (cls.reason === "scientific_notation") {
+          if (cls.reason === "scientific_notation" || EMBEDDED_SCIENTIFIC_RE.test(raw)) {
             residualSciCount += 1;
+          } else if (
+            cls.kind === "protected" &&
+            cls.reason === "mixed_text" &&
+            (containsUnmaskedMonetarySignal(raw) || /\$|\d/.test(raw))
+          ) {
+            residualMixedCount += 1;
           }
           continue;
         }
@@ -1085,7 +1105,9 @@ export function scaleFinancialTable(
     }
   }
 
-  // 5. Re-verify rendered output strings end-to-end so auditReport reflects actual serialized truth
+  // 5. Re-verify rendered output strings end-to-end (passing knownMonetaryCells so scaled bare integers
+  // like 1000*2=2000 verify accurately without false year rejection, B2)
+  const knownMonetaryCells = new Set<string>(working.keys());
   let maxAbsCents = 0n;
   let passedEqs = 0;
   let failedEqs = 0;
@@ -1093,7 +1115,7 @@ export function scaleFinancialTable(
 
   for (const eq of concreteEquations) {
     const origEv = originalEvaluations.get(eq.uid);
-    const scaledEv = evaluateConcreteEquation(scaledRows, eq);
+    const scaledEv = evaluateConcreteEquation(scaledRows, eq, knownMonetaryCells);
     // An equation that was already broken on input cannot silently earn a green pass via rounding coincidence (P0-2)
     const entryPassed = scaledEv.passed && (origEv ? origEv.passed : true);
 
@@ -1134,12 +1156,20 @@ export function scaleFinancialTable(
   const nowIso = new Date().toISOString();
   const scaledTable = buildFormattedTable(scaledRows);
   const sortedScaledCols = Array.from(scaledColSet).sort((a, b) => a - b);
-  const fingerprintColumns = Array.from({ length: colCount }, (_, c) => c).filter(
-    (c) => !scaledColSet.has(c)
-  );
-  const rowFingerprints = originalRows.map((r) => fingerprintColumns.map((c) => r[c] ?? ""));
+
+  // A5: Record PER-ROW unscaled (colIndex, rawValue) fingerprints so mixed columns
+  // (where row 3 is scaled but rows 1-2 have unscaled SKU/detail) stay in rows 1-2 fingerprints!
+  const rowFingerprints: CellFingerprintEntry[][] = originalRows.map((row, r) => {
+    const entries: CellFingerprintEntry[] = [];
+    for (let c = 0; c < colCount; c++) {
+      if (!working.has(cellKey(r, c))) {
+        entries.push([c, row[c] ?? ""]);
+      }
+    }
+    return entries;
+  });
   for (const pr of protectedRowMap.values()) {
-    pr.fingerprint = [...(rowFingerprints[pr.row] ?? [])];
+    pr.fingerprint = (rowFingerprints[pr.row] ?? []).map(([c, v]) => [c, v] as CellFingerprintEntry);
   }
 
   const sessionMap: SessionMap = {
@@ -1155,7 +1185,6 @@ export function scaleFinancialTable(
     colCount,
     headers,
     rowLabels,
-    fingerprintColumns,
     rowFingerprints,
     scaledColumns: sortedScaledCols,
     protectedColumns: Array.from(protectedColMap.values()).sort((a, b) => a.col - b.col),

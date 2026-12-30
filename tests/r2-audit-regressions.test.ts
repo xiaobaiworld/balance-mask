@@ -373,7 +373,7 @@ describe("Codex R2 blind-audit closure suite (6 P0: A1/A2/A4/A5/A6/A7 + 4 P1: B1
       }) as unknown as Record<string, unknown>;
       const resObj = disabledRes.result as Record<string, unknown>;
       assert.equal(resObj.isError, true);
-      assert.equal((resObj.structuredContent as Record<string, unknown>).error, "FILE_ACCESS_DISABLED");
+      assert.equal((resObj.structuredContent as Record<string, unknown>).errorCode, "FILE_ACCESS_DISABLED");
     } finally {
       if (prevAllowed !== undefined) process.env.BALANCE_MASK_ALLOWED_DIR = prevAllowed;
     }
@@ -439,7 +439,7 @@ describe("Codex R2 blind-audit closure suite (6 P0: A1/A2/A4/A5/A6/A7 + 4 P1: B1
       const unbalStr = JSON.stringify(unbalRes);
       assert.equal(unbalRes.isError, true);
       assert.equal(unbalStr.includes("123.45"), false, "original error 123.45 MUST NOT leak");
-      assert.equal((unbalRes.structuredContent as Record<string, unknown>).error, "UNBALANCED_INPUT");
+      assert.equal((unbalRes.structuredContent as Record<string, unknown>).errorCode, "UNBALANCED_INPUT");
 
       // A7 Repro 2: Mixed prose / scientific notation in Notes MUST return isError=true and WITHHOLD scaledTable & sessionId
       const mixedRes = await rpc(3, "tools/call", {
