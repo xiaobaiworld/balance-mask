@@ -801,9 +801,12 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
  */
 const HWS = "[ \\t\\u00a0\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000]";
 
-/** Common non-USD 3-letter ISO currency code prefixes (A6). */
+/** Common non-USD 3-letter ISO currency code prefixes/suffixes (A6). */
 const NON_USD_ISO_CODES =
-  "(?:EUR|GBP|JPY|CHF|CNY|RMB|CAD|AUD|NZD|HKD|SGD|KRW|INR|MXN|BRL|SEK|NOK|DKK|PLN|ZAR)";
+  "(?:CAD|AUD|NZD|HKD|SGD|TWD|MXN|BRL|EUR|GBP|JPY|CHF|CNY|RMB|INR|KRW|SEK|NOK|DKK|PLN|ZAR)";
+
+/** Compact non-USD dollar prefixes (CA$, C$, AU$, A$, NZ$, HK$, S$, NT$, MX$, R$) (A6). */
+const NON_USD_DOLLAR_PREFIX = "(?:CA|AU|NZ|HK|NT|MX|[CASR])\\$";
 
 /**
  * Strict US numeric body: either proper thousands-grouped integer (1,234 or 1,234,567)
@@ -812,23 +815,28 @@ const NON_USD_ISO_CODES =
  */
 const STRICT_NUM = "(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?";
 
+/** Optional dollar/sign/parenthesized number body used inside non-USD currency spans (A6). */
+const OPT_DOLLAR_NUM = `(?:\\(${HWS}*\\$?${HWS}*${STRICT_NUM}${HWS}*\\)|[+-]?\\$?${HWS}*[+-]?${STRICT_NUM})`;
+
 /** Range connector supporting ASCII hyphen, en-dash (U+2013), em-dash (U+2014), Unicode minus (U+2212), or "to" (A6). */
 const RANGE_SEP = `(?:${HWS}*[-\\u2013\\u2014\\u2212]${HWS}*|${HWS}+to${HWS}+)`;
 
 /**
  * Stage-1 maximal lexical tokenizer for AI reply prose (P0-6, A6).
  * Precedence groups shared-unit ranges (10.00–100.00%, 10.00–100.00x) and foreign currency
- * prefix/suffix/range expressions (10.00 EUR, EUR 10.00–100.00, €10.00–100.00) BEFORE
+ * combinations (CAD $10.00, C$10.00, $10.00 CAD, EUR 10.00–100.00, €10.00–100.00) BEFORE
  * splitting individual USD or bare numbers.
  */
 const LEX_TEXT_SPAN_RE = new RegExp(
   [
     // 0a. Shared-unit percentage or multiple ranges (e.g. "10.00–100.00%", "10.00–100.00x", "10.00 to 100.00%") -> skip intact
     `(?<![\\w.$€£¥₹₩₽₿])[+-]?${STRICT_NUM}${RANGE_SEP}[+-]?${STRICT_NUM}${HWS}*(?:%|(?:[xX×](?!\\w)))`,
-    // 0b. Prefixed non-USD 3-letter ISO currency code single OR range (e.g. "EUR 10.00", "EUR 10.00–100.00") -> skip intact
-    `\\b${NON_USD_ISO_CODES}${HWS}+[+-]?${STRICT_NUM}(?:${RANGE_SEP}[+-]?${STRICT_NUM})?(?:${HWS}*[%xX×](?!\\w))?`,
-    // 0c. Trailing non-USD 3-letter ISO currency code single OR range (e.g. "10.00 EUR", "10.00–100.00 EUR") -> skip intact
-    `(?<![\\w.$€£¥₹₩₽₿])[+-]?${STRICT_NUM}(?:${RANGE_SEP}[+-]?${STRICT_NUM})?${HWS}+${NON_USD_ISO_CODES}\\b`,
+    // 0b. Prefixed non-USD 3-letter ISO currency code + optional "$" / parens / range (e.g. "CAD $10.00", "CAD ($10.00)", "CAD $10.00–$100.00", "EUR 10.00–100.00") -> skip intact
+    `\\b${NON_USD_ISO_CODES}${HWS}+${OPT_DOLLAR_NUM}(?:${RANGE_SEP}${OPT_DOLLAR_NUM})?(?:${HWS}*[%xX×](?!\\w))?`,
+    // 0c. Compact non-USD dollar prefix (e.g. "C$10.00", "CA$10.00", "A$10.00", "HK$10.00", "(C$10.00)", "C$10.00–$100.00") -> skip intact
+    `(?:\\(${HWS}*(?<![A-Za-z])${NON_USD_DOLLAR_PREFIX}${HWS}*${STRICT_NUM}${HWS}*\\)|(?<![A-Za-z])[+-]?${NON_USD_DOLLAR_PREFIX}${HWS}*[+-]?${STRICT_NUM}(?:${RANGE_SEP}(?:${NON_USD_DOLLAR_PREFIX}|\\$)?${HWS}*[+-]?${STRICT_NUM})?)(?:${HWS}*[%xX×](?!\\w))?`,
+    // 0d. Trailing non-USD 3-letter ISO currency code after "$"/parens/plain single OR range (e.g. "$10.00 CAD", "($10.00) CAD", "10.00 EUR", "$10.00–$100.00 CAD") -> skip intact
+    `(?<![\\w.$€£¥₹₩₽₿])${OPT_DOLLAR_NUM}(?:${RANGE_SEP}${OPT_DOLLAR_NUM})?${HWS}+${NON_USD_ISO_CODES}\\b`,
     // 1. Foreign currency symbols single OR range (e.g. "€10.00", "€10.00–100.00") -> skip intact
     `\\(${HWS}*[€£¥₹₩₽₿]${HWS}*[+-]?${STRICT_NUM}${HWS}*\\)`,
     `[€£¥₹₩₽₿]${HWS}*[+-]?${STRICT_NUM}(?:${RANGE_SEP}(?:[€£¥₹₩₽₿]${HWS}*)?[+-]?${STRICT_NUM})?(?:${HWS}*[%xX×](?!\\w))?`,
@@ -858,7 +866,7 @@ const LEX_TEXT_SPAN_RE = new RegExp(
 );
 
 const NON_MONETARY_SPAN_RE = new RegExp(
-  `^(?:${NON_USD_ISO_CODES}${HWS}+)|(?:${HWS}+${NON_USD_ISO_CODES}$)|[€£¥₹₩₽₿]|[%xX×]${HWS}*$|^[A-Za-z]|\\d+-\\d+-\\d+|^\\d{2}-\\d{7}$|\\d+\\.\\d+\\.\\d+|[eE][+-]?\\d+$`
+  `^(?:${NON_USD_ISO_CODES}${HWS}+)|(?:${HWS}+${NON_USD_ISO_CODES}$)|(?:(?<![A-Za-z])${NON_USD_DOLLAR_PREFIX})|[€£¥₹₩₽₿]|[%xX×]${HWS}*$|^[A-Za-z]|\\d+-\\d+-\\d+|^\\d{2}-\\d{7}$|\\d+\\.\\d+\\.\\d+|[eE][+-]?\\d+$`
 );
 
 function detectStringMode(

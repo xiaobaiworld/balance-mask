@@ -141,18 +141,30 @@ export function formatTsv(rows: readonly (readonly string[])[]): string {
   return formatDelimited(rows, "\t");
 }
 
+const INVALID_TABLE_INPUT_MSG =
+  "Invalid table input: expected rows array, CSV string, or { rows | csv | tsv } object";
+
 export function normalizeTableInput(input: TableInput): string[][] {
   let rawRows: string[][];
-  if (Array.isArray(input)) {
+  if (typeof input === "string") {
+    rawRows = parseCsv(input);
+  } else if (Array.isArray(input)) {
+    if (!input.every((r) => Array.isArray(r))) {
+      throw new TypeError(INVALID_TABLE_INPUT_MSG);
+    }
     rawRows = input.map((r) => r.map((c) => String(c)));
-  } else if ("rows" in input) {
-    rawRows = input.rows.map((r) => r.map((c) => String(c)));
-  } else if ("csv" in input) {
-    rawRows = parseCsv(input.csv);
-  } else if ("tsv" in input) {
-    rawRows = parseTsv(input.tsv);
+  } else if (typeof input === "object" && input !== null) {
+    if ("rows" in input && Array.isArray(input.rows) && input.rows.every((r) => Array.isArray(r))) {
+      rawRows = input.rows.map((r) => r.map((c) => String(c)));
+    } else if ("csv" in input && typeof input.csv === "string") {
+      rawRows = parseCsv(input.csv);
+    } else if ("tsv" in input && typeof input.tsv === "string") {
+      rawRows = parseTsv(input.tsv);
+    } else {
+      throw new TypeError(INVALID_TABLE_INPUT_MSG);
+    }
   } else {
-    throw new Error("Invalid table input: expected rows, csv, or tsv");
+    throw new TypeError(INVALID_TABLE_INPUT_MSG);
   }
 
   if (rawRows.length === 0) {

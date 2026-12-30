@@ -223,6 +223,10 @@ export class LocalSessionStore {
     return entry.sessionMap;
   }
 
+  getMaxSessions(): number {
+    return this.maxSessions;
+  }
+
   size(): number {
     return this.store.size;
   }
@@ -1391,6 +1395,17 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
         if (res !== null) {
           responses.push(res);
         }
+      }
+      // B4: Reject any single batch creating more sessions than maxSessions so returned IDs are never evicted mid-batch
+      if (batchOverlay.staged.length > sessionStore.getMaxSessions()) {
+        return {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32000,
+            message: "Batch exceeds session store capacity",
+          },
+        };
       }
       if (responses.length === 0) {
         if (batchOverlay.staged.length > 0) {

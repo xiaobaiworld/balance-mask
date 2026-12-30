@@ -50,6 +50,7 @@ export interface ProtectedCell {
 export type ClassifiedCell = ParsedMoney | ProtectedCell;
 
 export type TableInput =
+  | string
   | string[][]
   | { rows: string[][] }
   | { csv: string }
