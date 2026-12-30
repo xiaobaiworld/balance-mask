@@ -532,7 +532,9 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
     group.cells.add(k);
   }
 
-  // A5: Verify per-row fingerprints cover exact complement of scaled cells in each row
+  // A5: Verify per-row fingerprints cover exact complement of scaled cells in each row,
+  // AND enforce A5/A4 protected-metadata invariant: every unscaled valid en-US monetary cell
+  // in a data row MUST be covered by either protectedRows or protectedColumns!
   const rowFps = sessionMap.rowFingerprints as CellFingerprintEntry[][];
   for (let r = 0; r < rowCount; r++) {
     const scaledInRow = scaledColsByRow.get(r) ?? new Set<number>();
@@ -551,6 +553,40 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
         code: "SESSION_INTEGRITY_MISMATCH",
         location: `sessionMap.rowFingerprints[${r}]`,
         message: `Row ${r} fingerprint columns do not match unscaled cells in row ${r}`,
+      });
+      return conflicts;
+    }
+
+    if (r >= startRow) {
+      for (const [col, rawVal] of actualFp) {
+        if (
+          !protectedRowSet.has(r) &&
+          !protectedColSet.has(col) &&
+          parseEnUsMoney(rawVal, { allowYearLike: false }) !== null
+        ) {
+          conflicts.push({
+            code: "SESSION_INTEGRITY_MISMATCH",
+            location: `sessionMap.rowFingerprints[${r}]`,
+            message: `Unscaled monetary cell at (${r}, ${col}) is not covered by protectedRows or protectedColumns (possible tampered/pruned protection metadata)`,
+          });
+          return conflicts;
+        }
+      }
+    }
+  }
+
+  // Verify every protectedRow record's fingerprint matches rowFingerprints[pr.row]
+  for (let i = 0; i < (sessionMap.protectedRows as Array<{ row: number; fingerprint: CellFingerprintEntry[] }>).length; i++) {
+    const pr = (sessionMap.protectedRows as Array<{ row: number; fingerprint: CellFingerprintEntry[] }>)[i]!;
+    const rowFp = rowFps[pr.row]!;
+    if (
+      pr.fingerprint.length !== rowFp.length ||
+      pr.fingerprint.some(([c, v], idx) => c !== rowFp[idx]![0] || v !== rowFp[idx]![1])
+    ) {
+      conflicts.push({
+        code: "SESSION_INTEGRITY_MISMATCH",
+        location: `sessionMap.protectedRows[${i}]`,
+        message: `protectedRows[${i}].fingerprint does not match rowFingerprints[${pr.row}]`,
       });
       return conflicts;
     }
@@ -776,16 +812,26 @@ const NON_USD_ISO_CODES =
  */
 const STRICT_NUM = "(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?";
 
+/** Range connector supporting ASCII hyphen, en-dash (U+2013), em-dash (U+2014), Unicode minus (U+2212), or "to" (A6). */
+const RANGE_SEP = `(?:${HWS}*[-\\u2013\\u2014\\u2212]${HWS}*|${HWS}+to${HWS}+)`;
+
 /**
  * Stage-1 maximal lexical tokenizer for AI reply prose (P0-6, A6).
+ * Precedence groups shared-unit ranges (10.00–100.00%, 10.00–100.00x) and foreign currency
+ * prefix/suffix/range expressions (10.00 EUR, EUR 10.00–100.00, €10.00–100.00) BEFORE
+ * splitting individual USD or bare numbers.
  */
 const LEX_TEXT_SPAN_RE = new RegExp(
   [
-    // 0. Non-USD 3-letter ISO currency codes (EUR 10.00, GBP 10.00, JPY 10.00, CHF 10.00, CNY 10.00) -> skip intact
-    `\\b${NON_USD_ISO_CODES}${HWS}+[+-]?${STRICT_NUM}(?:${HWS}*[\\-%xX×](?!\\w))?`,
-    // 1. Foreign currency symbols -> skip intact
+    // 0a. Shared-unit percentage or multiple ranges (e.g. "10.00–100.00%", "10.00–100.00x", "10.00 to 100.00%") -> skip intact
+    `(?<![\\w.$€£¥₹₩₽₿])[+-]?${STRICT_NUM}${RANGE_SEP}[+-]?${STRICT_NUM}${HWS}*(?:%|(?:[xX×](?!\\w)))`,
+    // 0b. Prefixed non-USD 3-letter ISO currency code single OR range (e.g. "EUR 10.00", "EUR 10.00–100.00") -> skip intact
+    `\\b${NON_USD_ISO_CODES}${HWS}+[+-]?${STRICT_NUM}(?:${RANGE_SEP}[+-]?${STRICT_NUM})?(?:${HWS}*[%xX×](?!\\w))?`,
+    // 0c. Trailing non-USD 3-letter ISO currency code single OR range (e.g. "10.00 EUR", "10.00–100.00 EUR") -> skip intact
+    `(?<![\\w.$€£¥₹₩₽₿])[+-]?${STRICT_NUM}(?:${RANGE_SEP}[+-]?${STRICT_NUM})?${HWS}+${NON_USD_ISO_CODES}\\b`,
+    // 1. Foreign currency symbols single OR range (e.g. "€10.00", "€10.00–100.00") -> skip intact
     `\\(${HWS}*[€£¥₹₩₽₿]${HWS}*[+-]?${STRICT_NUM}${HWS}*\\)`,
-    `[€£¥₹₩₽₿]${HWS}*[+-]?${STRICT_NUM}(?:${HWS}*[%xX×](?!\\w))?`,
+    `[€£¥₹₩₽₿]${HWS}*[+-]?${STRICT_NUM}(?:${RANGE_SEP}(?:[€£¥₹₩₽₿]${HWS}*)?[+-]?${STRICT_NUM})?(?:${HWS}*[%xX×](?!\\w))?`,
     // 2. Parenthesized USD or plain numeric with %/x suffix -> skip intact
     `\\(${HWS}*\\$?${HWS}*[+-]?${STRICT_NUM}${HWS}*[%xX×]${HWS}*\\)`,
     // 3. Alphanumeric dashed codes (SKU-12.00, ID-2026) -> skip intact
@@ -812,7 +858,7 @@ const LEX_TEXT_SPAN_RE = new RegExp(
 );
 
 const NON_MONETARY_SPAN_RE = new RegExp(
-  `^(?:${NON_USD_ISO_CODES}${HWS}+)|[€£¥₹₩₽₿]|[%xX×]${HWS}*$|^[A-Za-z]|\\d+-\\d+-\\d+|^\\d{2}-\\d{7}$|\\d+\\.\\d+\\.\\d+|[eE][+-]?\\d+$`
+  `^(?:${NON_USD_ISO_CODES}${HWS}+)|(?:${HWS}+${NON_USD_ISO_CODES}$)|[€£¥₹₩₽₿]|[%xX×]${HWS}*$|^[A-Za-z]|\\d+-\\d+-\\d+|^\\d{2}-\\d{7}$|\\d+\\.\\d+\\.\\d+|[eE][+-]?\\d+$`
 );
 
 function detectStringMode(

@@ -111,7 +111,7 @@ This document records the core architectural, mathematical, and safety decisions
   1. Depend on `@modelcontextprotocol/sdk` and return `sessionMap` to clients.
   2. Keep zero-dependency `stdio` JSON-RPC 2.0 server (`src/mcp/server.ts`), store `sessionMap` exclusively inside an in-process private `LocalSessionStore` (TTL + max-entry eviction) keyed by a 128-bit CSPRNG `sessionId`, return only masked tables + sanitized audit reports (zero original values or factors), support direct local disk `.csv`/`.tsv` reads via `filePath` (with extension, regular-file, size, and optional `BALANCE_MASK_ALLOWED_DIR` checks), enforce strict per-tool argument schemas (`-32602` on unknown keys / invalid types / multiple table inputs), and support JSON-RPC 2.0 batches on `2025-03-26`/`2024-11-05` while rejecting them on `2025-06-18`.
 - **Decision**: **Option 2**.
-- **Rationale**: Keeps runtime `dependencies` at `0` and zero network imports (`node:fs`, `node:path`, `node:readline`, `node:url` only), eliminates original-value leakage from MCP tool outputs, and keeps packed npm tarball size compact (`~56 kB`, enforced under a `64 KiB` CI budget via `npm run pack:check`).
+- **Rationale**: Keeps runtime `dependencies` at `0` and zero network imports (`node:fs`, `node:path`, `node:readline`, `node:url` only), eliminates original-value leakage from MCP tool outputs, and keeps packed npm tarball size compact (`~59 kB`, enforced under a `64 KiB` CI budget via `npm run pack:check`).
 - **Reopen Trigger**: If persistent cross-process encrypted session storage or MCP resources/subscriptions are required in a future wave.
 
 ---
@@ -165,3 +165,18 @@ This document records the core architectural, mathematical, and safety decisions
   3. **Coordinate-Only `allowYearLike` (B2)**: Bind `allowYearLike` exclusively to registered scaled coordinates (and pass `knownMonetaryCells` to scaled equation verification); abort with `VALUE_COLLISION` in value mode whenever a scaled year-like value collides with an unscaled year in the same table.
   4. **Lexer & Header/Label Scan (A1, A2, A6)**: Unify negative/paren currency and scientific notation scanning across headers/labels/notes; include explicit error target tokens (`ERROR`, `#DIV/0!`, etc.) in implicit column-axis equations; support full Unicode horizontal whitespace before `%`/`x` and non-USD ISO currency prefixes (`EUR`, `GBP`, `JPY`, `CHF`, `CNY`, etc.).
 - **Reopen Trigger**: Only if multi-locale currency support is explicitly added in a future wave.
+
+---
+
+## DD-012: Universal Unscaled-Cell Residual Scan, Protected-Metadata Invariant & Transactional MCP Batches (R4 Audit Closure)
+
+- **Date**: 2026-12-30
+- **Status**: Accepted & Verified
+- **Problem**: R4 audit surfaced 7 narrow boundary cases: non-letter compound currency strings (`$321.89 / $654.32`, `$321.89*`, `$321.89†`), Unicode minus (`U+2212`) and trailing currency (`321.89 USD`); pruning `protectedRows` or selective `protectedColumns` entries before value-mode restore; shared-unit ranges (`10.00–100.00%`, `10.00–100.00x`) and trailing/ranged foreign currencies (`10.00 EUR`, `EUR 10.00–100.00`); standalone `verifyBalance` on bare-integer `2000`; Excel error literals `#SPILL!` / `#CALC!`; oversized JSON-RPC batch arrays mutating/evicting sessions prior to wire rejection; and `0/0` equation counts on early `UNBALANCED_INPUT` throws.
+- **Decision**:
+  1. **Universal Residual Scan (A1)**: Scan every unscaled, non-explicitly-exempt cell (regardless of `classifyCell` category) with `detectResidualMonetarySignal` covering Unicode minus signs, currency symbols, prefixed/suffixed ISO codes, footnotes, compound expressions, and scientific notation.
+  2. **Protected Metadata Invariant (A5/A4)**: Enforce in `validateSessionMap` (shared by both `position` and `value` modes) that every unscaled en-US monetary cell recorded in `rowFingerprints` MUST be covered by `protectedRows` or `protectedColumns`, and every `protectedRows[i].fingerprint` MUST match `rowFingerprints[row]`.
+  3. **Shared-Unit & Foreign-Currency Range Grouping (A6)**: Tokenize shared-unit ranges (`<num><dash|to><num>%` / `x`) and prefixed/suffixed/ranged non-USD currency spans before splitting individual numbers.
+  4. **Explicit Equation Year Semantics & Universal Excel Error Regex (B2, A2)**: Default `allowYearLike: true` for cells explicitly referenced by a declared equation in `evaluateConcreteEquation`, and match all Excel error literals (`/^#[a-z0-9_\/]+[!?]$/i`).
+  5. **Transactional Batch Staging & Accurate `UNBALANCED_INPUT` Counts (B4, P2)**: Stage all batch session creations in a per-batch overlay and commit to `LocalSessionStore` ONLY after the complete encoded batch JSON-RPC wire line passes `<= 4 MiB`; evaluate all original equations before throwing `UnbalancedInputError` with exact `totalEquations`/`failedEquations`.
+- **Reopen Trigger**: Only if future protocol versions introduce streaming partial batch responses.

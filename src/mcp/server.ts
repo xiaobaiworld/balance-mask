@@ -25,7 +25,11 @@ import {
   type TableInput,
 } from "../index.js";
 import { validateBalanceEquation } from "../core/equations.js";
-import { containsUnmaskedMonetarySignal } from "../core/scale.js";
+import {
+  containsUnmaskedMonetarySignal,
+  detectResidualMonetarySignal,
+  UnbalancedInputError,
+} from "../core/scale.js";
 
 const SERVER_NAME = "balance-mask";
 const SERVER_VERSION = "0.1.0";
@@ -144,8 +148,41 @@ export class LocalSessionStore {
     }
   }
 
-  canAccept(sessionMap: SessionMap): boolean {
-    return this.estimateBytes(sessionMap) <= this.maxTotalBytes;
+  createSessionId(): string {
+    return this.generateSessionId();
+  }
+
+  estimateSessionBytes(sessionMap: SessionMap): number {
+    return this.estimateBytes(sessionMap);
+  }
+
+  canAccept(sessionMap: SessionMap, extraPendingBytes = 0): boolean {
+    return this.estimateBytes(sessionMap) + extraPendingBytes <= this.maxTotalBytes;
+  }
+
+  /** Non-mutating lookup used inside an uncommitted JSON-RPC batch (B4). */
+  peek(sessionId: string): SessionMap | null {
+    const entry = this.store.get(sessionId);
+    if (!entry) return null;
+    if (Date.now() - entry.lastAccessedMs > this.ttlMs) {
+      return null;
+    }
+    return entry.sessionMap;
+  }
+
+  /** Atomically commit staged batch sessions after the full batch wire response passes size checks (B4). */
+  commitStaged(entries: ReadonlyArray<{ id: string; sessionMap: SessionMap; estimatedBytes: number }>): void {
+    const now = Date.now();
+    for (const item of entries) {
+      this.prune(now, item.estimatedBytes);
+      this.store.set(item.id, {
+        sessionMap: item.sessionMap,
+        estimatedBytes: item.estimatedBytes,
+        createdAtMs: now,
+        lastAccessedMs: now,
+      });
+      this.currentTotalBytes += item.estimatedBytes;
+    }
   }
 
   put(sessionMap: SessionMap): string {
@@ -692,16 +729,20 @@ function collectAffectedFailureIndices(
     }
   }
 
+  const explicitProtCols = new Set(
+    sessionMap.protectedColumns.filter((pc) => pc.reason === "explicit_option").map((pc) => pc.col)
+  );
+  const explicitProtRows = new Set(sessionMap.protectedRows.map((pr) => pr.row));
+
   for (let r = startRow; r < rowCount; r++) {
+    if (explicitProtRows.has(r)) continue;
     for (let c = 0; c < colCount; c++) {
-      if (c === labelCol) continue;
+      if (c === labelCol || explicitProtCols.has(c)) continue;
+      if (Object.prototype.hasOwnProperty.call(sessionMap.cells, `${r}:${c}`)) continue;
       const raw = normalizedRows[r]?.[c] ?? "";
+      const sig = detectResidualMonetarySignal(raw, { includePlainMoney: false });
       const cls = classifyCell(raw);
-      if (
-        cls.kind === "protected" &&
-        (cls.reason === "scientific_notation" ||
-          (cls.reason === "mixed_text" && (containsUnmaskedMonetarySignal(raw) || /\$|\d/.test(raw))))
-      ) {
+      if (sig !== null || (cls.kind === "protected" && cls.reason === "mixed_text" && /\d/.test(raw))) {
         rowSet.add(r);
         colSet.add(c);
       }
@@ -830,11 +871,20 @@ export interface McpServerInstance {
   handlePayload: (parsed: unknown) => JsonRpcResponse | JsonRpcResponse[] | null;
 }
 
+interface BatchSessionOverlay {
+  staged: Array<{ id: string; sessionMap: SessionMap; estimatedBytes: number }>;
+  byId: Map<string, SessionMap>;
+  stagedBytes: number;
+}
+
 export function createMcpServer(options?: { sessionStore?: LocalSessionStore }): McpServerInstance {
   const sessionStore = options?.sessionStore ?? new LocalSessionStore();
   let negotiatedProtocolVersion: string | null = null;
 
-  const handleMessage = (raw: unknown): JsonRpcResponse | null => {
+  const handleMessageInternal = (
+    raw: unknown,
+    batchOverlay?: BatchSessionOverlay
+  ): JsonRpcResponse | null => {
     if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
       return {
         jsonrpc: "2.0",
@@ -1081,7 +1131,8 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
 
             // B4: Verify session memory budget AND exact final encoded JSON-RPC wire line size (<= 4 MiB)
             // BEFORE committing the session into LocalSessionStore so rejected calls leave store untouched!
-            if (!sessionStore.canAccept(scaled.sessionMap)) {
+            const pendingBatchBytes = batchOverlay ? batchOverlay.stagedBytes : 0;
+            if (!sessionStore.canAccept(scaled.sessionMap, pendingBatchBytes)) {
               const memPayload = buildSanitizedFailurePayload({
                 errorCode: "SESSION_MEMORY_LIMIT",
                 warningCodes: ["SESSION_MEMORY_LIMIT"],
@@ -1117,8 +1168,17 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
               return makeWireBudgetedResponse(id, tooLargePayload, true);
             }
 
-            // Wire budget verified -> NOW commit session to local private store
-            const sessionId = sessionStore.put(scaled.sessionMap);
+            // Wire budget verified -> commit directly for single calls, or stage atomically for batches (B4)
+            let sessionId: string;
+            if (batchOverlay) {
+              sessionId = sessionStore.createSessionId();
+              const estimatedBytes = sessionStore.estimateSessionBytes(scaled.sessionMap);
+              batchOverlay.staged.push({ id: sessionId, sessionMap: scaled.sessionMap, estimatedBytes });
+              batchOverlay.byId.set(sessionId, scaled.sessionMap);
+              batchOverlay.stagedBytes += estimatedBytes;
+            } else {
+              sessionId = sessionStore.put(scaled.sessionMap);
+            }
             const safePayload = {
               sessionId,
               scaledTable: formattedOutput,
@@ -1182,7 +1242,9 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
               if (typeof args.sessionId !== "string" || args.sessionId.trim().length === 0) {
                 throw new InvalidParamsError("sessionId must be a non-empty string");
               }
-              const stored = sessionStore.get(args.sessionId);
+              const stored = batchOverlay
+                ? (batchOverlay.byId.get(args.sessionId) ?? sessionStore.peek(args.sessionId))
+                : sessionStore.get(args.sessionId);
               if (!stored) {
                 const missingPayload = {
                   status: "error",
@@ -1267,10 +1329,14 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
               error: { code: -32602, message: err.message },
             };
           }
-          // A7 & B3: Strictly allowlisted failure payload with zero original values, zero factor literals, zero host paths
+          // A7, B3 & P2: Strictly allowlisted failure payload preserving exact equation counts on UNBALANCED_INPUT
           const errorCode = sanitizeCoreErrorCodeForMcp(err);
+          const totalEquations = err instanceof UnbalancedInputError ? err.totalEquations : 0;
+          const failedEquations = err instanceof UnbalancedInputError ? err.failedEquations : 0;
           const errPayload = buildSanitizedFailurePayload({
             errorCode,
+            totalEquations,
+            failedEquations,
             warningCodes: [errorCode],
             warningCount: 1,
           });
@@ -1288,9 +1354,12 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
     }
   };
 
+  const handleMessage = (raw: unknown): JsonRpcResponse | null => handleMessageInternal(raw);
+
   /**
    * Handle a single JSON-RPC object OR a JSON-RPC 2.0 batch array according to the
    * negotiated MCP protocol version (2025-03-26/2024-11-05 allow batches; 2025-06-18 rejects batches, P2-1).
+   * Batch session writes are staged atomically and committed ONLY if the complete batch wire response <= 4 MiB (B4).
    */
   const handlePayload = (parsed: unknown): JsonRpcResponse | JsonRpcResponse[] | null => {
     if (Array.isArray(parsed)) {
@@ -1311,18 +1380,27 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
           error: { code: -32600, message: "Invalid Request: empty batch array" },
         };
       }
+      const batchOverlay: BatchSessionOverlay = {
+        staged: [],
+        byId: new Map(),
+        stagedBytes: 0,
+      };
       const responses: JsonRpcResponse[] = [];
       for (const item of parsed) {
-        const res = handleMessage(item);
+        const res = handleMessageInternal(item, batchOverlay);
         if (res !== null) {
           responses.push(res);
         }
       }
       if (responses.length === 0) {
+        if (batchOverlay.staged.length > 0) {
+          sessionStore.commitStaged(batchOverlay.staged);
+        }
         return null;
       }
       const batchWireBytes = Buffer.byteLength(`${JSON.stringify(responses)}\n`, "utf8");
       if (batchWireBytes > MAX_MCP_RESPONSE_BYTES) {
+        // Discard all staged sessions so SessionStore size, bytes, and existing sessions remain 100% untouched (B4)
         return {
           jsonrpc: "2.0",
           id: null,
@@ -1332,10 +1410,13 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
           },
         };
       }
+      if (batchOverlay.staged.length > 0) {
+        sessionStore.commitStaged(batchOverlay.staged);
+      }
       return responses;
     }
 
-    return handleMessage(parsed);
+    return handleMessageInternal(parsed);
   };
 
   return {

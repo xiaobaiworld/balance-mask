@@ -70,8 +70,9 @@ export function cellKey(row: number, col: number): string {
   return `${row}:${col}`;
 }
 
+// Matches ERROR/ERR/NaN/#N/A plus all Excel error literals (#SPILL!, #CALC!, #DIV/0!, #REF!, #VALUE!, #NAME?, #NUM!, #NULL!, etc.) (A2)
 const EXPLICIT_ERROR_TOKEN_RE =
-  /^(?:error|err|nan|#error!|#div\/0!|#ref!|#value!|#name\?|#n\/a|#num!|#null!)$/i;
+  /^(?:error|err|nan|#n\/a|#[a-z0-9_\/]+[!?])$/i;
 
 function isValidRef(ref: unknown): ref is number | string {
   return (typeof ref === "number" && Number.isInteger(ref) && ref >= 0) || typeof ref === "string";
@@ -649,7 +650,10 @@ export function evaluateConcreteEquation(
 
   if (eq.kind === "linear") {
     const targetRaw = rows[eq.target.row]?.[eq.target.col] ?? "";
-    const targetAllowYear = knownMonetaryCells?.has(cellKey(eq.target.row, eq.target.col)) ?? false;
+    // B2: Cells explicitly referenced by a declared equation are parsed with allowYearLike: true
+    // so scaled bare integers (e.g. 1000 + 1000 = 2000) verify accurately in both scaleFinancialTable and standalone verifyBalance.
+    const targetAllowYear =
+      knownMonetaryCells === undefined ? true : knownMonetaryCells.has(cellKey(eq.target.row, eq.target.col));
     const targetMoney = parseEnUsMoney(targetRaw, { allowYearLike: targetAllowYear });
     if (!targetMoney) {
       return {
@@ -671,7 +675,8 @@ export function evaluateConcreteEquation(
     let expectedCents = 0n;
     for (const term of eq.terms) {
       const termRaw = rows[term.coord.row]?.[term.coord.col] ?? "";
-      const termAllowYear = knownMonetaryCells?.has(cellKey(term.coord.row, term.coord.col)) ?? false;
+      const termAllowYear =
+        knownMonetaryCells === undefined ? true : knownMonetaryCells.has(cellKey(term.coord.row, term.coord.col));
       const parsed = readCellCentsForEquation(termRaw, termAllowYear);
       if (!parsed.valid) {
         return {
@@ -714,8 +719,10 @@ export function evaluateConcreteEquation(
   const denRaw = rows[eq.denominator.row]?.[eq.denominator.col] ?? "";
 
   const targetPct = parsePercentage(targetRaw);
-  const numAllowYear = knownMonetaryCells?.has(cellKey(eq.numerator.row, eq.numerator.col)) ?? false;
-  const denAllowYear = knownMonetaryCells?.has(cellKey(eq.denominator.row, eq.denominator.col)) ?? false;
+  const numAllowYear =
+    knownMonetaryCells === undefined ? true : knownMonetaryCells.has(cellKey(eq.numerator.row, eq.numerator.col));
+  const denAllowYear =
+    knownMonetaryCells === undefined ? true : knownMonetaryCells.has(cellKey(eq.denominator.row, eq.denominator.col));
   const numMoney = parseEnUsMoney(numRaw, { allowYearLike: numAllowYear });
   const denMoney = parseEnUsMoney(denRaw, { allowYearLike: denAllowYear });
 

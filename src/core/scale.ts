@@ -43,20 +43,67 @@ export const DEFAULT_PRIVACY_NOTE = [
   "[Do not reformat, round, or infer original values; all ratios and balance equations remain preserved.]",
 ].join("\n");
 
-// Unified negative/paren currency and scientific notation detectors for header/label/notes scanning (A1)
-const EMBEDDED_CURRENCY_RE =
-  /(?:[+-]\s*)?\$\s*(?:[+-]\s*|\(\s*)?\d|\(\s*\$\s*\d|\bUSD\s*\$?\s*(?:[+-]\s*|\(\s*)?\d/i;
+// Unified residual currency/scientific scanner covering ASCII & Unicode minus signs (U+2212/U+2013/U+2014),
+// currency symbols, prefixed & suffixed ISO codes (e.g. "321.89 USD"), footnotes ("$321.89*", "$321.89†"),
+// compound amounts ("$321.89 / $654.32", "$321.89–$654.32"), and scientific notation (A1).
+const ISO_CODES_PATTERN =
+  "(?:USD|EUR|GBP|JPY|CHF|CNY|RMB|CAD|AUD|NZD|HKD|SGD|KRW|INR|MXN|BRL|SEK|NOK|DKK|PLN|ZAR)";
+const EMBEDDED_CURRENCY_SYMBOL_RE =
+  /(?:[+-\u2212\u2013\u2014]\s*)?[$€£¥₹₩₽₿]\s*(?:[+-\u2212\u2013\u2014]\s*|\(\s*)?\d|\(\s*[$€£¥₹₩₽₿]\s*\d/;
+const EMBEDDED_CURRENCY_PREFIX_ISO_RE = new RegExp(
+  `\\b${ISO_CODES_PATTERN}\\s*(?:[$€£¥₹₩₽₿]\\s*)?(?:[+-\\u2212\\u2013\\u2014]\\s*|\\(\\s*)?\\d`,
+  "i"
+);
+const EMBEDDED_CURRENCY_SUFFIX_ISO_RE = new RegExp(
+  `\\d(?:\\.\\d+)?\\)?\\s*${ISO_CODES_PATTERN}\\b`,
+  "i"
+);
 const EMBEDDED_SCIENTIFIC_RE =
-  /(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?[eE][+-]?\d+(?![A-Za-z0-9_])/;
+  /(?<![A-Za-z0-9_])[+-\u2212]?\d+(?:\.\d+)?[eE][+-\u2212]?\d+(?![A-Za-z0-9_])/;
+
+export type ResidualSignalKind = "scientific" | "monetary" | null;
+
+/**
+ * Scan any unscaled cell for residual monetary or scientific-notation data (A1).
+ * `includePlainMoney`: true for header/label cells (catches headerless tables like "12,345.67"),
+ * false for heuristic-protected ID columns (so bare SKU "123456" is not false-flagged).
+ */
+export function detectResidualMonetarySignal(
+  raw: string,
+  options?: { includePlainMoney?: boolean }
+): ResidualSignalKind {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (EMBEDDED_SCIENTIFIC_RE.test(trimmed)) {
+    return "scientific";
+  }
+  if (
+    EMBEDDED_CURRENCY_SYMBOL_RE.test(trimmed) ||
+    EMBEDDED_CURRENCY_PREFIX_ISO_RE.test(trimmed) ||
+    EMBEDDED_CURRENCY_SUFFIX_ISO_RE.test(trimmed)
+  ) {
+    return "monetary";
+  }
+  if (options?.includePlainMoney !== false && parseEnUsMoney(trimmed) !== null) {
+    return "monetary";
+  }
+  return null;
+}
 
 export function containsUnmaskedMonetarySignal(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  return (
-    parseEnUsMoney(trimmed) !== null ||
-    EMBEDDED_CURRENCY_RE.test(trimmed) ||
-    EMBEDDED_SCIENTIFIC_RE.test(trimmed)
-  );
+  return detectResidualMonetarySignal(raw, { includePlainMoney: true }) !== null;
+}
+
+export class UnbalancedInputError extends Error {
+  readonly totalEquations: number;
+  readonly failedEquations: number;
+
+  constructor(message: string, totalEquations: number, failedEquations: number) {
+    super(message);
+    this.name = "UnbalancedInputError";
+    this.totalEquations = totalEquations;
+    this.failedEquations = failedEquations;
+  }
 }
 
 interface WorkingCell {
@@ -850,24 +897,38 @@ export function scaleFinancialTable(
   });
 
   // Key original evaluations by unique concrete `uid` so duplicate column headers never overwrite (P1-7)
+  // Evaluate ALL equations before throwing UNBALANCED_INPUT so strict mode reports exact totalEquations/failedEquations (P2)
   const originalEvaluations = new Map<string, ReturnType<typeof evaluateConcreteEquation>>();
   const balancedLinearEqs: ConcreteLinearEquation[] = [];
+  let origFailedCount = 0;
+  let firstOrigFailMsg: string | null = null;
 
   for (const eq of concreteEquations) {
+    // On original table, keep knownMonetaryCells=undefined? No: pass empty set so unscaled bare year
+    // targets like T=2026 still fail when unbalanced; wait: 100+200 != 2026 fails either way!
     const origEv = evaluateConcreteEquation(originalRows, eq);
     originalEvaluations.set(eq.uid, origEv);
 
     if (!origEv.passed) {
+      origFailedCount += 1;
       const msg =
         origEv.failureReason ??
         `Input equation "${eq.id}" (${eq.targetLabel}) is unbalanced before scaling (original error: ${origEv.errorStr}).`;
-      if (options.strictInputBalance) {
-        throw new Error(`UNBALANCED_INPUT: ${msg}`);
+      if (firstOrigFailMsg === null) {
+        firstOrigFailMsg = msg;
       }
       warnings.push(msg);
     } else if (eq.kind === "linear") {
       balancedLinearEqs.push(eq);
     }
+  }
+
+  if (options.strictInputBalance && origFailedCount > 0) {
+    throw new UnbalancedInputError(
+      `UNBALANCED_INPUT: ${firstOrigFailMsg}`,
+      concreteEquations.length,
+      origFailedCount
+    );
   }
 
   // 3. Classify cells and run bounded reconciliation (retry factor up to 5 times if non-pinned and infeasible)
@@ -914,21 +975,22 @@ export function scaleFinancialTable(
     for (let r = startRow; r < rowCount; r++) {
       for (let c = 0; c < colCount; c++) {
         const raw = originalRows[r]![c]!;
+        const isExplicitProtected = explicitProtectedColSet.has(c) || protectedRowMap.has(r);
         if (protectedColMap.has(c) || protectedRowMap.has(r)) {
           protectedCellCount += 1;
-          if (c !== labelColumn) {
-            const cls = classifyCell(raw);
-            if (
-              cls.kind === "protected" &&
-              (cls.reason === "scientific_notation" || EMBEDDED_SCIENTIFIC_RE.test(raw))
-            ) {
+          // A1: Scan EVERY non-explicitly-exempt unscaled cell (including Notes, heuristic-protected columns,
+          // non-letter compounds like "$321.89 / $654.32", footnotes "$321.89*", Unicode minus, trailing USD, sci)
+          if (c !== labelColumn && !isExplicitProtected) {
+            const sig = detectResidualMonetarySignal(raw, { includePlainMoney: false });
+            if (sig === "scientific") {
               residualSciCount += 1;
-            } else if (
-              cls.kind === "protected" &&
-              cls.reason === "mixed_text" &&
-              (containsUnmaskedMonetarySignal(raw) || /\$|\d/.test(raw))
-            ) {
+            } else if (sig === "monetary") {
               residualMixedCount += 1;
+            } else {
+              const cls = classifyCell(raw);
+              if (cls.kind === "protected" && cls.reason === "mixed_text" && /\d/.test(raw)) {
+                residualMixedCount += 1;
+              }
             }
           }
           continue;
@@ -937,13 +999,10 @@ export function scaleFinancialTable(
         const cls = classifyCell(raw);
         if (cls.kind === "protected") {
           protectedCellCount += 1;
-          if (cls.reason === "scientific_notation" || EMBEDDED_SCIENTIFIC_RE.test(raw)) {
+          const sig = detectResidualMonetarySignal(raw, { includePlainMoney: false });
+          if (sig === "scientific") {
             residualSciCount += 1;
-          } else if (
-            cls.kind === "protected" &&
-            cls.reason === "mixed_text" &&
-            (containsUnmaskedMonetarySignal(raw) || /\$|\d/.test(raw))
-          ) {
+          } else if (sig === "monetary" || (cls.reason === "mixed_text" && /\d/.test(raw))) {
             residualMixedCount += 1;
           }
           continue;
