@@ -1,6 +1,6 @@
 import { buildFormattedTable, normalizeTableInput, parseCsv, parseTsv } from "./csv.js";
 import { cellKey } from "./equations.js";
-import { formatEnUsMoney, parseEnUsMoney } from "./money.js";
+import { absBigInt, formatEnUsMoney, parseEnUsMoney } from "./money.js";
 import type {
   RestoreConflict,
   RestoreOptions,
@@ -29,10 +29,18 @@ function parseSignedBigIntString(val: unknown): bigint | null {
   return BigInt(val);
 }
 
+function stringSetsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
 /**
- * Strictly validate SessionMap structure AND full bidirectional consistency
- * between `cells`, `valueIndex`, `collisions`, `protectedColumns`, `protectedRows`,
- * `headers`, and `rowLabels` (P0-4 & P0-5).
+ * Strictly validate SessionMap structure, mathematical factor/rounding bounds,
+ * protected column/row metadata, row fingerprints, and full bidirectional consistency
+ * between `cells`, `valueIndex`, and `collisions` (P0-4, A4, A5, B2).
  */
 function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
   const conflicts: RestoreConflict[] = [];
@@ -57,6 +65,8 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
     "colCount",
     "headers",
     "rowLabels",
+    "fingerprintColumns",
+    "rowFingerprints",
     "scaledColumns",
     "protectedColumns",
     "protectedRows",
@@ -104,22 +114,22 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
   }
 
   const factor = sessionMap.factor;
-  const num = parsePositiveBigIntString(sessionMap.factorNumerator);
-  const den = parsePositiveBigIntString(sessionMap.factorDenominator);
+  const factorNum = parsePositiveBigIntString(sessionMap.factorNumerator);
+  const factorDen = parsePositiveBigIntString(sessionMap.factorDenominator);
   if (typeof factor !== "number" || !Number.isFinite(factor) || factor <= 0) {
     conflicts.push({
       code: "INVALID_SESSION_MAP",
       location: "sessionMap.factor",
       message: "sessionMap.factor must be a positive finite number",
     });
-  } else if (!num || !den) {
+  } else if (!factorNum || !factorDen) {
     conflicts.push({
       code: "INVALID_SESSION_MAP",
       location: "sessionMap.factorNumerator",
       message: "sessionMap.factorNumerator and factorDenominator must be positive integer strings",
     });
   } else {
-    const rationalApprox = Number(num) / Number(den);
+    const rationalApprox = Number(factorNum) / Number(factorDen);
     if (Math.abs(rationalApprox - factor) > 1e-6) {
       conflicts.push({
         code: "SESSION_INTEGRITY_MISMATCH",
@@ -168,6 +178,15 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
   const rowCount = sessionMap.rowCount as number;
   const colCount = sessionMap.colCount as number;
   const hasHeaderRow = sessionMap.hasHeaderRow as boolean;
+  const labelColumn = sessionMap.labelColumn as number;
+
+  if (colCount > 0 && labelColumn >= colCount) {
+    conflicts.push({
+      code: "INVALID_SESSION_MAP",
+      location: "sessionMap.labelColumn",
+      message: `sessionMap.labelColumn (${labelColumn}) is out of bounds for colCount=${colCount}`,
+    });
+  }
 
   if (
     !Array.isArray(sessionMap.headers) ||
@@ -204,6 +223,36 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
     });
   }
 
+  if (
+    !Array.isArray(sessionMap.fingerprintColumns) ||
+    !sessionMap.fingerprintColumns.every(
+      (c) => Number.isInteger(c) && (c as number) >= 0 && (c as number) < colCount
+    )
+  ) {
+    conflicts.push({
+      code: "INVALID_SESSION_MAP",
+      location: "sessionMap.fingerprintColumns",
+      message: "sessionMap.fingerprintColumns must contain valid column indices",
+    });
+  }
+
+  if (
+    !Array.isArray(sessionMap.rowFingerprints) ||
+    sessionMap.rowFingerprints.length !== rowCount ||
+    !sessionMap.rowFingerprints.every(
+      (fp) =>
+        Array.isArray(fp) &&
+        fp.length === (sessionMap.fingerprintColumns as number[]).length &&
+        fp.every((v) => typeof v === "string")
+    )
+  ) {
+    conflicts.push({
+      code: "INVALID_SESSION_MAP",
+      location: "sessionMap.rowFingerprints",
+      message: "sessionMap.rowFingerprints must match rowCount x fingerprintColumns",
+    });
+  }
+
   const protectedColSet = new Set<number>();
   if (!Array.isArray(sessionMap.protectedColumns)) {
     conflicts.push({
@@ -229,6 +278,14 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
         });
         break;
       }
+      if (protectedColSet.has(pc.col as number)) {
+        conflicts.push({
+          code: "SESSION_INTEGRITY_MISMATCH",
+          location: `sessionMap.protectedColumns[${i}]`,
+          message: `Duplicate column ${pc.col} in sessionMap.protectedColumns`,
+        });
+        break;
+      }
       protectedColSet.add(pc.col as number);
     }
   }
@@ -249,12 +306,22 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
         (pr.row as number) < 0 ||
         (pr.row as number) >= rowCount ||
         typeof pr.label !== "string" ||
-        typeof pr.reason !== "string"
+        typeof pr.reason !== "string" ||
+        !Array.isArray(pr.fingerprint) ||
+        !pr.fingerprint.every((v) => typeof v === "string")
       ) {
         conflicts.push({
           code: "INVALID_SESSION_MAP",
           location: `sessionMap.protectedRows[${i}]`,
           message: "Malformed entry in sessionMap.protectedRows",
+        });
+        break;
+      }
+      if (protectedRowSet.has(pr.row as number)) {
+        conflicts.push({
+          code: "SESSION_INTEGRITY_MISMATCH",
+          location: `sessionMap.protectedRows[${i}]`,
+          message: `Duplicate row ${pr.row} in sessionMap.protectedRows`,
         });
         break;
       }
@@ -288,9 +355,52 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
     return conflicts;
   }
 
-  // Validate every cell entry AND rebuild expected valueIndex + collisions from cells
+  // A4: Verify labelColumn is accounted for in protectedColumns or scaledColumns (catches emptied protectedColumns)
+  const scaledColSetFromMeta = new Set<number>(sessionMap.scaledColumns as number[]);
+  if (colCount > 0 && !protectedColSet.has(labelColumn) && !scaledColSetFromMeta.has(labelColumn)) {
+    conflicts.push({
+      code: "SESSION_INTEGRITY_MISMATCH",
+      location: "sessionMap.protectedColumns",
+      message: `labelColumn (${labelColumn}) is absent from both protectedColumns and scaledColumns`,
+    });
+    return conflicts;
+  }
+  for (const sc of scaledColSetFromMeta) {
+    if (protectedColSet.has(sc)) {
+      conflicts.push({
+        code: "SESSION_INTEGRITY_MISMATCH",
+        location: "sessionMap.protectedColumns",
+        message: `Column ${sc} appears in both protectedColumns and scaledColumns`,
+      });
+      return conflicts;
+    }
+  }
+
+  // Verify fingerprintColumns equals exact complement of scaledColumns
+  const expectedFpCols = Array.from({ length: colCount }, (_, c) => c).filter(
+    (c) => !scaledColSetFromMeta.has(c)
+  );
+  const actualFpCols = sessionMap.fingerprintColumns as number[];
+  if (
+    actualFpCols.length !== expectedFpCols.length ||
+    actualFpCols.some((c, idx) => c !== expectedFpCols[idx])
+  ) {
+    conflicts.push({
+      code: "SESSION_INTEGRITY_MISMATCH",
+      location: "sessionMap.fingerprintColumns",
+      message: "sessionMap.fingerprintColumns does not match non-scaled columns",
+    });
+    return conflicts;
+  }
+
+  // Validate every cell entry, enforce mathematical factor rounding bounds (A4),
+  // accept year-like scaled bare integers (B2), and rebuild expected valueIndex + collisions
   const cellsObj = sessionMap.cells as Record<string, unknown>;
-  const expectedIndex = new Map<string, Map<string, { originalRaws: Set<string>; cells: Set<string> }>>();
+  const expectedIndex = new Map<
+    string,
+    Map<string, { originalRaws: Set<string>; scaledRaws: Set<string>; cells: Set<string> }>
+  >();
+  const actualScaledColsFromCells = new Set<number>();
   const startRow = hasHeaderRow ? 1 : 0;
 
   for (const [k, rawEntry] of Object.entries(cellsObj)) {
@@ -309,15 +419,19 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
     const originalCentsStr = rawEntry.originalCents;
     const scaledRaw = rawEntry.scaledRaw;
     const scaledCentsStr = rawEntry.scaledCents;
+    const fmt = rawEntry.format;
+
+    const origCents = parseSignedBigIntString(originalCentsStr);
+    const scaledCents = parseSignedBigIntString(scaledCentsStr);
 
     if (
       !Number.isInteger(row) ||
       !Number.isInteger(col) ||
       typeof originalRaw !== "string" ||
       typeof scaledRaw !== "string" ||
-      parseSignedBigIntString(originalCentsStr) === null ||
-      parseSignedBigIntString(scaledCentsStr) === null ||
-      !isPlainObject(rawEntry.format)
+      origCents === null ||
+      scaledCents === null ||
+      !isPlainObject(fmt)
     ) {
       conflicts.push({
         code: "INVALID_SESSION_MAP",
@@ -356,9 +470,12 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
       return conflicts;
     }
 
-    const parsedOrig = parseEnUsMoney(originalRaw);
-    const parsedScaled = parseEnUsMoney(scaledRaw);
-    if (!parsedOrig || parsedOrig.cents.toString() !== originalCentsStr) {
+    actualScaledColsFromCells.add(cNum);
+
+    // B2: allowYearLike: true so scaled bare integers falling in 1900–2099 (e.g. 1000 * 2 = 2000) validate cleanly
+    const parsedOrig = parseEnUsMoney(originalRaw, { allowYearLike: true });
+    const parsedScaled = parseEnUsMoney(scaledRaw, { allowYearLike: true });
+    if (!parsedOrig || parsedOrig.cents !== origCents) {
       conflicts.push({
         code: "SESSION_INTEGRITY_MISMATCH",
         location: `sessionMap.cells.${k}`,
@@ -366,11 +483,44 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
       });
       return conflicts;
     }
-    if (!parsedScaled || parsedScaled.cents.toString() !== scaledCentsStr) {
+    if (!parsedScaled || parsedScaled.cents !== scaledCents) {
       conflicts.push({
         code: "SESSION_INTEGRITY_MISMATCH",
         location: `sessionMap.cells.${k}`,
         message: `Cell "${k}" scaledRaw ("${scaledRaw}") does not match scaledCents (${scaledCentsStr})`,
+      });
+      return conflicts;
+    }
+
+    // A4: Enforce exact mathematical factor & [floor, ceil] rounding-bound consistency + sign/zero preservation
+    if (origCents === 0n && scaledCents !== 0n) {
+      conflicts.push({
+        code: "SESSION_INTEGRITY_MISMATCH",
+        location: `sessionMap.cells.${k}`,
+        message: `Cell "${k}" violates zero preservation (originalCents=0 but scaledCents=${scaledCentsStr})`,
+      });
+      return conflicts;
+    }
+    if ((origCents > 0n && scaledCents < 0n) || (origCents < 0n && scaledCents > 0n)) {
+      conflicts.push({
+        code: "SESSION_INTEGRITY_MISMATCH",
+        location: `sessionMap.cells.${k}`,
+        message: `Cell "${k}" violates sign preservation between originalCents and scaledCents`,
+      });
+      return conflicts;
+    }
+
+    const isWholeDollarUnit =
+      fmt.decimals === 0 && origCents % 100n === 0n && scaledCents % 100n === 0n;
+    const unit = isWholeDollarUnit ? 100n : 1n;
+    const scaledUnits = scaledCents / unit;
+    const origUnits = origCents / unit;
+    const diffMicros = absBigInt(scaledUnits * factorDen! - origUnits * factorNum!);
+    if (diffMicros >= factorDen!) {
+      conflicts.push({
+        code: "SESSION_INTEGRITY_MISMATCH",
+        location: `sessionMap.cells.${k}`,
+        message: `Cell "${k}" originalCents/scaledCents are mathematically inconsistent with sessionMap factor`,
       });
       return conflicts;
     }
@@ -382,11 +532,25 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
     }
     let group = byOrig.get(originalCentsStr as string);
     if (!group) {
-      group = { originalRaws: new Set(), cells: new Set() };
+      group = { originalRaws: new Set(), scaledRaws: new Set(), cells: new Set() };
       byOrig.set(originalCentsStr as string, group);
     }
     group.originalRaws.add(originalRaw);
+    group.scaledRaws.add(scaledRaw);
     group.cells.add(k);
+  }
+
+  // Verify scaledColumns matches exact set of columns present in cells
+  if (
+    actualScaledColsFromCells.size !== scaledColSetFromMeta.size ||
+    Array.from(actualScaledColsFromCells).some((c) => !scaledColSetFromMeta.has(c))
+  ) {
+    conflicts.push({
+      code: "SESSION_INTEGRITY_MISMATCH",
+      location: "sessionMap.scaledColumns",
+      message: "sessionMap.scaledColumns does not match columns present in sessionMap.cells",
+    });
+    return conflicts;
   }
 
   // Bidirectional consistency check: sessionMap.valueIndex MUST exactly match cells
@@ -401,11 +565,28 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
     return conflicts;
   }
 
-  const expectedCollisionKeys = new Set<string>();
+  const expectedCollisionBuckets = new Map<
+    string,
+    { originalCentsSet: Set<string>; scaledExamples: Set<string>; originalRaws: Set<string> }
+  >();
+
   for (const [scaledCentsKey, byOrig] of expectedIndex.entries()) {
     if (byOrig.size > 1) {
-      expectedCollisionKeys.add(scaledCentsKey);
+      const originalCentsSet = new Set<string>();
+      const scaledExamples = new Set<string>();
+      const originalRaws = new Set<string>();
+      for (const [oc, grp] of byOrig.entries()) {
+        originalCentsSet.add(oc);
+        for (const sr of grp.scaledRaws) scaledExamples.add(sr);
+        for (const oraw of grp.originalRaws) originalRaws.add(oraw);
+      }
+      expectedCollisionBuckets.set(scaledCentsKey, {
+        originalCentsSet,
+        scaledExamples,
+        originalRaws,
+      });
     }
+
     const rawList = valueIndexObj[scaledCentsKey];
     if (!Array.isArray(rawList) || rawList.length !== byOrig.size) {
       conflicts.push({
@@ -454,7 +635,7 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
         return conflicts;
       }
 
-      const parsedItemOrig = parseEnUsMoney(item.originalRaw);
+      const parsedItemOrig = parseEnUsMoney(item.originalRaw, { allowYearLike: true });
       if (
         !parsedItemOrig ||
         parsedItemOrig.cents.toString() !== origCentsStr ||
@@ -469,7 +650,7 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
       }
 
       const itemCells = new Set(item.cells as string[]);
-      if (itemCells.size !== expectedGroup.cells.size) {
+      if (!stringSetsEqual(itemCells, expectedGroup.cells)) {
         conflicts.push({
           code: "SESSION_INTEGRITY_MISMATCH",
           location: `sessionMap.valueIndex.${scaledCentsKey}`,
@@ -477,40 +658,83 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
         });
         return conflicts;
       }
-      for (const ck of expectedGroup.cells) {
-        if (!itemCells.has(ck)) {
-          conflicts.push({
-            code: "SESSION_INTEGRITY_MISMATCH",
-            location: `sessionMap.valueIndex.${scaledCentsKey}`,
-            message: `valueIndex["${scaledCentsKey}"].cells is missing coordinate "${ck}"`,
-          });
-          return conflicts;
-        }
-      }
     }
   }
 
-  // Verify collisions array matches expectedCollisionKeys
+  // A4: Deep verification of reconstructed collisions array (scaledCents, originalCentsList, examples)
   const actualCollisions = sessionMap.collisions as unknown[];
-  if (actualCollisions.length !== expectedCollisionKeys.size) {
+  if (actualCollisions.length !== expectedCollisionBuckets.size) {
     conflicts.push({
       code: "SESSION_INTEGRITY_MISMATCH",
       location: "sessionMap.collisions",
-      message: `sessionMap.collisions count (${actualCollisions.length}) does not match cells collisions (${expectedCollisionKeys.size})`,
+      message: `sessionMap.collisions count (${actualCollisions.length}) does not match cells collisions (${expectedCollisionBuckets.size})`,
     });
     return conflicts;
   }
 
-  for (const colObj of actualCollisions) {
+  const seenCollisionKeys = new Set<string>();
+  for (let i = 0; i < actualCollisions.length; i++) {
+    const colObj = actualCollisions[i];
     if (
       !isPlainObject(colObj) ||
       typeof colObj.scaledCents !== "string" ||
-      !expectedCollisionKeys.has(colObj.scaledCents)
+      !Array.isArray(colObj.originalCentsList) ||
+      !colObj.originalCentsList.every((v) => typeof v === "string") ||
+      !Array.isArray(colObj.originalExamples) ||
+      !colObj.originalExamples.every((v) => typeof v === "string") ||
+      !Array.isArray(colObj.scaledExamples) ||
+      !colObj.scaledExamples.every((v) => typeof v === "string")
     ) {
       conflicts.push({
         code: "SESSION_INTEGRITY_MISMATCH",
-        location: "sessionMap.collisions",
-        message: "sessionMap.collisions does not match recomputed collisions from cells",
+        location: `sessionMap.collisions[${i}]`,
+        message: "Malformed collision entry in sessionMap.collisions",
+      });
+      return conflicts;
+    }
+
+    const expectedBucket = expectedCollisionBuckets.get(colObj.scaledCents);
+    if (!expectedBucket || seenCollisionKeys.has(colObj.scaledCents)) {
+      conflicts.push({
+        code: "SESSION_INTEGRITY_MISMATCH",
+        location: `sessionMap.collisions[${i}]`,
+        message: `Collision bucket "${colObj.scaledCents}" does not match cells`,
+      });
+      return conflicts;
+    }
+    seenCollisionKeys.add(colObj.scaledCents);
+
+    const actualOrigCentsSet = new Set(colObj.originalCentsList as string[]);
+    if (
+      colObj.originalCentsList.length !== expectedBucket.originalCentsSet.size ||
+      !stringSetsEqual(actualOrigCentsSet, expectedBucket.originalCentsSet)
+    ) {
+      conflicts.push({
+        code: "SESSION_INTEGRITY_MISMATCH",
+        location: `sessionMap.collisions[${i}].originalCentsList`,
+        message: `Collision bucket "${colObj.scaledCents}" originalCentsList does not match cells`,
+      });
+      return conflicts;
+    }
+
+    const actualScaledExSet = new Set(colObj.scaledExamples as string[]);
+    if (!stringSetsEqual(actualScaledExSet, expectedBucket.scaledExamples)) {
+      conflicts.push({
+        code: "SESSION_INTEGRITY_MISMATCH",
+        location: `sessionMap.collisions[${i}].scaledExamples`,
+        message: `Collision bucket "${colObj.scaledCents}" scaledExamples does not match cells`,
+      });
+      return conflicts;
+    }
+
+    if (
+      colObj.originalExamples.length !== expectedBucket.originalCentsSet.size ||
+      !(colObj.originalExamples as string[]).every((ex) => expectedBucket.originalRaws.has(ex))
+    ) {
+      conflicts.push({
+        code: "SESSION_INTEGRITY_MISMATCH",
+        location: `sessionMap.collisions[${i}].originalExamples`,
+        message: `Collision bucket "${colObj.scaledCents}" originalExamples does not match cells`,
       });
       return conflicts;
     }
@@ -520,40 +744,45 @@ function validateSessionMap(sessionMap: unknown): RestoreConflict[] {
 }
 
 /**
- * Stage-1 maximal lexical tokenizer for AI reply prose (P0-6).
- * Consumes FULL currency, percentage, multiple, foreign-currency, date/ID, version,
- * and scientific-notation spans without prefix backtracking so:
- * - "$10.00-$100.00" tokenizes as "$10.00", then "$100.00"
- * - "$1,000.00%" tokenizes as one complete non-monetary span and is skipped intact
- * - "€10.00" tokenizes as one complete foreign-currency span and is skipped intact
- * - "10.00 %" and "10.00 x" tokenize with their trailing unit and are skipped intact
+ * Strict US numeric body: either proper thousands-grouped integer (1,234 or 1,234,567)
+ * or ungrouped integer (10, 100), plus optional decimal part.
+ * NEVER eats trailing sentence/list punctuation commas like "$10, $100, and $1,000." (A6).
+ */
+const STRICT_NUM = "(?:\\d{1,3}(?:,\\d{3})+(?!\\d)|\\d+)(?:\\.\\d+)?";
+
+/**
+ * Stage-1 maximal lexical tokenizer for AI reply prose (P0-6, A6).
+ * - Separates thousands commas from punctuation commas ("$10, $100, and $1,000.")
+ * - Handles bare numeric ranges ("10.00-100.00") and USD ranges ("$10.00-$100.00")
+ * - Handles spaced accounting parens ("($ 10.00)", "$( 10.00)")
+ * - Preserves foreign currencies ("€10.00"), percentages ("$1,000.00%", "10.00 %"), multiples ("10.00 x")
  */
 const LEX_TEXT_SPAN_RE = new RegExp(
   [
-    // 1. Foreign currency symbols (optionally parenthesized or with trailing unit) -> skip
-    "\\(\\s*[€£¥₹₩₽₿]\\s*[+-]?\\d[\\d,]*(?:\\.\\d+)?\\s*\\)",
-    "[€£¥₹₩₽₿]\\s*[+-]?\\d[\\d,]*(?:\\.\\d+)?(?:\\s*[%xX×](?!\\w))?",
-    // 2. Parenthesized USD or plain numeric with %/x suffix -> skip
-    "\\(\\s*\\$?\\s*[+-]?\\d[\\d,]*(?:\\.\\d+)?\\s*[%xX×]\\s*\\)",
-    // 3. Alphanumeric dashed codes (SKU-12.00, ID-2026) -> skip
-    "[A-Za-z][A-Za-z0-9]*-\\d[\\d,.]*",
-    // 4. Multi-dash numeric IDs / ISO dates (2026-12-30, 12-3456789) -> skip
-    "\\d+(?:-\\d+)+",
-    // 5. Multi-dot versions (1.00.2) -> skip
-    "\\d+(?:\\.\\d+){2,}",
-    // 6. Scientific notation (1.2e5, 3.4E-2) -> skip
-    "[+-]?\\d+(?:\\.\\d+)?[eE][+-]?\\d+",
-    // 7. Parenthesized en-US USD: ($1,234.56) or $(1,234.56), capturing optional trailing unit
-    "\\(\\$\\d[\\d,]*(?:\\.\\d+)?\\)(?:\\s*[%xX×](?!\\w))?",
-    "\\$\\(\\d[\\d,]*(?:\\.\\d+)?\\)(?:\\s*[%xX×](?!\\w))?",
-    // 8. Signed/unsigned USD: -$10.00, $10.00-, $10.00, $1,000.00%
-    // Leading +/- only allowed if not preceded by word/digit/currency (so "$10.00-$100.00" starts span 2 at "$100.00")
-    // Trailing '-' only consumed if NOT followed by digit or currency symbol
-    "(?:(?<![\\w.$€£¥₹₩₽₿])[+-])?\\$[+-]?\\d[\\d,]*(?:\\.\\d+)?(?:-(?![\\d$€£¥₹₩₽₿]))?(?:\\s*[%xX×](?!\\w))?",
-    // 9. Parenthesized plain number: (1,234.56)
-    "\\(\\d[\\d,]*(?:\\.\\d+)?\\)(?:\\s*[%xX×](?!\\w))?",
-    // 10. Plain number with commas or decimals (capturing optional trailing unit with space!)
-    "(?<![\\w.$€£¥₹₩₽₿-])(?:-?\\d[\\d,]*(?:\\.\\d+)?)(?:-(?![\\d$€£¥₹₩₽₿]))?(?:\\s*[%xX×](?!\\w))?",
+    // 1. Foreign currency spans -> skip intact
+    `\\([ \\t]*[€£¥₹₩₽₿][ \\t]*[+-]?${STRICT_NUM}[ \\t]*\\)`,
+    `[€£¥₹₩₽₿][ \\t]*[+-]?${STRICT_NUM}(?:[ \\t]*[%xX×](?!\\w))?`,
+    // 2. Parenthesized USD or plain numeric with %/x suffix -> skip intact
+    `\\([ \\t]*\\$?[ \\t]*[+-]?${STRICT_NUM}[ \\t]*[%xX×][ \\t]*\\)`,
+    // 3. Alphanumeric dashed codes (SKU-12.00, ID-2026) -> skip intact
+    `[A-Za-z][A-Za-z0-9]*-\\d[\\d,.]*`,
+    // 4. Multi-dash numeric IDs / ISO dates (2026-12-30, 12-3456789) -> skip intact
+    `\\d+(?:-\\d+)+`,
+    // 5. Multi-dot versions (1.00.2) -> skip intact
+    `\\d+(?:\\.\\d+){2,}`,
+    // 6. Scientific notation (1.2e5, 3.4E-2) -> skip intact
+    `[+-]?\\d+(?:\\.\\d+)?[eE][+-]?\\d+`,
+    // 7. Parenthesized en-US USD (including spaces inside parens like "($ 10.00)" or "$( 10.00)")
+    `\\([ \\t]*\\$[ \\t]*${STRICT_NUM}[ \\t]*\\)(?:[ \\t]*[%xX×](?!\\w))?`,
+    `\\$[ \\t]*\\([ \\t]*${STRICT_NUM}[ \\t]*\\)(?:[ \\t]*[%xX×](?!\\w))?`,
+    // 8. Malformed comma-grouped USD (e.g. "$1,00") so strictUnmapped catches it instead of partial matching
+    `(?:(?<![\\w.$€£¥₹₩₽₿])[+-])?\\$[ \\t]*[+-]?\\d+(?:,\\d{1,2}(?!\\d)|,\\d{4,})(?:\\.\\d+)?(?:[ \\t]*[%xX×](?!\\w))?`,
+    // 9. Signed/unsigned USD: -$10.00, $10.00-, $10, $1,000, $1,000.00%
+    `(?:(?<![\\w.$€£¥₹₩₽₿])[+-])?\\$[ \\t]*[+-]?${STRICT_NUM}(?:-(?![\\d$€£¥₹₩₽₿]))?(?:[ \\t]*[%xX×](?!\\w))?`,
+    // 10. Parenthesized plain number: (1,234.56)
+    `\\([ \\t]*${STRICT_NUM}[ \\t]*\\)(?:[ \\t]*[%xX×](?!\\w))?`,
+    // 11. Plain number (supports bare ranges like "10.00-100.00" via lookbehind for .xx- or ,ddd-)
+    `(?:(?<![\\w.$€£¥₹₩₽₿-])|(?<=(?:\\.\\d{2}|,\\d{3})-))(?:-?${STRICT_NUM})(?:-(?![\\d$€£¥₹₩₽₿]))?(?:[ \\t]*[%xX×](?!\\w))?`,
   ].join("|"),
   "g"
 );
@@ -622,9 +851,7 @@ function restoreStructuredTable(
 
   const protectedColSet = new Set(sessionMap.protectedColumns.map((p) => p.col));
   const protectedRowSet = new Set(sessionMap.protectedRows.map((p) => p.row));
-  const protectedRowLabelSet = new Set(
-    sessionMap.protectedRows.map((p) => p.label.trim()).filter((l) => l.length > 0)
-  );
+  const scaledColSet = new Set(sessionMap.scaledColumns);
 
   if (strategy === "position") {
     const actualRowCount = rows.length;
@@ -665,21 +892,27 @@ function restoreStructuredTable(
       }
     }
 
-    // Verify row label identity so swapped/reordered rows NEVER write to the wrong row (P0-5)
+    // Verify FULL non-scaled row fingerprint (not just labelColumn!) so swapped duplicate-label
+    // rows distinguished by SKU/code columns NEVER overwrite wrong rows (P0-5, A5)
     const startRow = sessionMap.hasHeaderRow ? 1 : 0;
-    if (sessionMap.labelColumn >= 0 && sessionMap.labelColumn < sessionMap.colCount) {
-      for (let r = startRow; r < sessionMap.rowCount; r++) {
-        const actualLabel = rows[r]?.[sessionMap.labelColumn] ?? "";
-        const expectedLabel = sessionMap.rowLabels[r] ?? "";
-        if (actualLabel !== expectedLabel) {
-          conflicts.push({
-            code: "ROW_IDENTITY_MISMATCH",
-            location: `R${r}C${sessionMap.labelColumn}`,
-            scaledToken: actualLabel,
-            candidates: [expectedLabel],
-            message: `Row ${r} label expected "${expectedLabel}" but found "${actualLabel}" (possible row reorder). Refusing positional overwrite.`,
-          });
+    for (let r = startRow; r < sessionMap.rowCount; r++) {
+      const expectedFp = sessionMap.rowFingerprints[r] ?? [];
+      const actualFp = sessionMap.fingerprintColumns.map((c) => rows[r]?.[c] ?? "");
+      let mismatchCol = -1;
+      for (let i = 0; i < sessionMap.fingerprintColumns.length; i++) {
+        if (actualFp[i] !== expectedFp[i]) {
+          mismatchCol = sessionMap.fingerprintColumns[i]!;
+          break;
         }
+      }
+      if (mismatchCol !== -1) {
+        conflicts.push({
+          code: "ROW_IDENTITY_MISMATCH",
+          location: `R${r}C${mismatchCol}`,
+          scaledToken: rows[r]?.[mismatchCol] ?? "",
+          candidates: [expectedFp[sessionMap.fingerprintColumns.indexOf(mismatchCol)] ?? ""],
+          message: `Row ${r} non-scaled identity fingerprint mismatch at col ${mismatchCol} (possible row reorder or auxiliary column change). Refusing positional overwrite.`,
+        });
       }
     }
 
@@ -697,11 +930,11 @@ function restoreStructuredTable(
       };
     }
 
-    // Restore every mapped cell and verify its scaled value matches
+    // Restore every mapped cell and verify its scaled value matches (B2: allowYearLike: true)
     for (const [key, entry] of Object.entries(sessionMap.cells) as Array<[string, SessionCellEntry]>) {
       const currentRaw = rows[entry.row]?.[entry.col] ?? "";
       const expectedScaledCents = BigInt(entry.scaledCents);
-      const parsedCurrent = parseEnUsMoney(currentRaw);
+      const parsedCurrent = parseEnUsMoney(currentRaw, { allowYearLike: true });
 
       if (currentRaw === entry.scaledRaw || (parsedCurrent && parsedCurrent.cents === expectedScaledCents)) {
         outRows[entry.row]![entry.col] = entry.originalRaw;
@@ -725,7 +958,7 @@ function restoreStructuredTable(
         const key = cellKey(r, c);
         if (Object.prototype.hasOwnProperty.call(sessionMap.cells, key)) continue;
         const raw = rows[r]![c]!;
-        if (parseEnUsMoney(raw) !== null) {
+        if (parseEnUsMoney(raw, { allowYearLike: scaledColSet.has(c) }) !== null) {
           unmappedTokens.push({ token: raw, location: `R${r}C${c}` });
           conflicts.push({
             code: "UNMAPPED_VALUE",
@@ -737,19 +970,47 @@ function restoreStructuredTable(
       }
     }
   } else {
-    // Value-based structured table restoration (strictly respects protectedColumns AND protectedRows, P0-5)
+    // Value-based structured table restoration: match protected rows by STABLE row identity
+    // (fingerprint across non-scaled columns) so moving a protected row protects ONLY that row
+    // and never skips moved non-protected data rows (P0-5, A5).
     const startRow = sessionMap.hasHeaderRow ? 1 : 0;
+    const hasFingerprints = sessionMap.fingerprintColumns.length > 0;
+    const protectedFpKeys = new Set<string>(
+      sessionMap.protectedRows.map((pr) => JSON.stringify(pr.fingerprint))
+    );
+    const nonProtectedFpKeys = new Set<string>();
+    if (hasFingerprints) {
+      for (let r = startRow; r < sessionMap.rowCount; r++) {
+        if (protectedRowSet.has(r)) continue;
+        nonProtectedFpKeys.add(JSON.stringify(sessionMap.rowFingerprints[r] ?? []));
+      }
+    }
 
     for (let r = startRow; r < rows.length; r++) {
-      const rowLabel = (rows[r]?.[sessionMap.labelColumn] ?? "").trim();
-      if (protectedRowSet.has(r) || (rowLabel.length > 0 && protectedRowLabelSet.has(rowLabel))) {
+      if (hasFingerprints) {
+        const currentFpKey = JSON.stringify(
+          sessionMap.fingerprintColumns.map((c) => rows[r]?.[c] ?? "")
+        );
+        if (protectedFpKeys.has(currentFpKey)) {
+          if (nonProtectedFpKeys.has(currentFpKey)) {
+            conflicts.push({
+              code: "ROW_IDENTITY_MISMATCH",
+              location: `R${r}`,
+              message: `Row ${r} shares an ambiguous identity fingerprint between protected and non-protected rows. Refusing value restore.`,
+            });
+            continue;
+          }
+          // Unambiguously matches a protected row -> leave untouched
+          continue;
+        }
+      } else if (protectedRowSet.has(r)) {
         continue;
       }
 
       for (let c = 0; c < (rows[r]?.length ?? 0); c++) {
         if (protectedColSet.has(c)) continue;
         const raw = rows[r]![c]!;
-        const parsed = parseEnUsMoney(raw);
+        const parsed = parseEnUsMoney(raw, { allowYearLike: scaledColSet.has(c) });
         if (!parsed) continue;
 
         const matches = sessionMap.valueIndex[parsed.cents.toString()];
@@ -826,19 +1087,32 @@ function restoreAiText(
     const start = match.index;
     const end = start + token.length;
 
-    // Stage 2: skip any non-monetary span (foreign currencies, %, x multiples, dates, EINs, versions, SKUs, scientific notation)
+    // Stage 2: skip non-monetary spans (foreign currencies, %, x multiples, dates, EINs, versions, SKUs, scientific notation)
     if (NON_MONETARY_SPAN_RE.test(token)) {
       continue;
     }
 
-    // For plain numbers without "$", only treat as monetary prose if formatted with commas or .xx decimals
     const hasDollar = token.includes("$");
+    // For plain numbers without "$", only treat as monetary prose if formatted with commas or .xx decimals
     if (!hasDollar && !token.includes(",") && !/\.\d{2}/.test(token)) {
       continue;
     }
 
-    const parsed = parseEnUsMoney(token);
+    const parsed = parseEnUsMoney(token, { allowYearLike: hasDollar });
     if (!parsed) {
+      // A6: In strictUnmapped mode, a lexically dollar-marked token that fails strict parsing
+      // (e.g. malformed "$1,00") must be reported instead of silently ignored with passed: true
+      if (hasDollar) {
+        unmappedTokens.push({ token, location: `char:${start}` });
+        if (options.strictUnmapped) {
+          conflicts.push({
+            code: "UNMAPPED_VALUE",
+            location: `char:${start}`,
+            scaledToken: token,
+            message: `Monetary-like token "${token}" at offset ${start} could not be parsed as a valid en-US amount.`,
+          });
+        }
+      }
       continue;
     }
 

@@ -111,5 +111,43 @@ This document records the core architectural, mathematical, and safety decisions
   1. Depend on `@modelcontextprotocol/sdk` and return `sessionMap` to clients.
   2. Keep zero-dependency `stdio` JSON-RPC 2.0 server (`src/mcp/server.ts`), store `sessionMap` exclusively inside an in-process private `LocalSessionStore` (TTL + max-entry eviction) keyed by a 128-bit CSPRNG `sessionId`, return only masked tables + sanitized audit reports (zero original values or factors), support direct local disk `.csv`/`.tsv` reads via `filePath` (with extension, regular-file, size, and optional `BALANCE_MASK_ALLOWED_DIR` checks), enforce strict per-tool argument schemas (`-32602` on unknown keys / invalid types / multiple table inputs), and support JSON-RPC 2.0 batches on `2025-03-26`/`2024-11-05` while rejecting them on `2025-06-18`.
 - **Decision**: **Option 2**.
-- **Rationale**: Keeps runtime `dependencies` at `0` and zero network imports (`node:fs`, `node:path`, `node:readline`, `node:url` only), eliminates original-value leakage from MCP tool outputs, and keeps packed npm tarball size compact (`~47 kB`, enforced under a `64 KiB` CI budget via `npm run pack:check`).
+- **Rationale**: Keeps runtime `dependencies` at `0` and zero network imports (`node:fs`, `node:path`, `node:readline`, `node:url` only), eliminates original-value leakage from MCP tool outputs, and keeps packed npm tarball size compact (`~54 kB`, enforced under a `64 KiB` CI budget via `npm run pack:check`).
 - **Reopen Trigger**: If persistent cross-process encrypted session storage or MCP resources/subscriptions are required in a future wave.
+
+---
+
+## DD-008: Header/Label Residual Scanning & MCP Outbound Privacy Gate (R2 Audit A1, A7)
+
+- **Date**: 2026-12-30
+- **Status**: Accepted & Verified
+- **Problem**: R2 audit showed that skipped row-0 headers (e.g. headerless tables passed with default `hasHeaderRow: true`), label column entries containing embedded currency (`Paid $321.89`), `factor === 1`, internal exception messages (`original error: 123.45`), and failed `strictPrivacy` responses still leaked original figures across the MCP boundary.
+- **Decision**:
+  1. Scan skipped header rows and label columns for monetary patterns (`UNMASKED_HEADER_AMOUNT`, `UNMASKED_LABEL_AMOUNT`) and reject `factor === 1` under `strictPrivacy`.
+  2. Default `strictPrivacy: true` inside MCP `scale_financial_table` and enforce an outbound privacy gate: whenever balance or privacy verification fails, withhold `scaledTable` and `sessionId` completely and return `isError: true` with only sanitized `warningCodes` and sanitized `auditReport`.
+  3. Map all internal exceptions in MCP to static allowlisted error codes and generic messages with zero raw values or host paths.
+- **Reopen Trigger**: Only if a future trusted local-only admin mode explicitly requires raw error diagnostics.
+
+---
+
+## DD-009: Mathematical Factor-Bound Verification & Full Non-Scaled Row Fingerprints (R2 Audit A4, A5, B2)
+
+- **Date**: 2026-12-30
+- **Status**: Accepted & Verified
+- **Problem**: R2 audit demonstrated that coordinated tampering of both `cells` and `valueIndex` bypassed structural equality checks; duplicate row labels distinguished by auxiliary columns (`Fee` + `SKU: AA/BB`) bypassed label-only row identity checks; moving a `protectedRow` under value-mode restore skipped both old index and new row; and bare integers scaling into `1900–2099` (`1000 * 2 = 2000`) failed year-like parsing on round-trip.
+- **Decision**:
+  1. Enforce exact `BigInt` factor-bound, sign-preservation, and zero-preservation checks on every cell in `sessionMap`, plus full reconstruction of `collisions` and verification of `protectedColumns`/`scaledColumns` disjointness.
+  2. Store `fingerprintColumns` (all non-scaled columns) and `rowFingerprints` in `sessionMap`, verifying full row fingerprints in positional restore and identifying `protectedRows` by stable fingerprint in value restore.
+  3. Pass `{ allowYearLike: true }` to `parseEnUsMoney` strictly when validating or restoring known scaled coordinates/columns, preserving 4-digit year protection during initial untrusted classification.
+- **Reopen Trigger**: If future versions add cryptographic MACs/signatures over `sessionMap` for untrusted external persistence.
+
+---
+
+## DD-010: Restricted Single-Handle `filePath` & Explicit Resource/Memory Budgets (R2 Audit B3, B4)
+
+- **Date**: 2026-12-30
+- **Status**: Accepted & Verified
+- **Problem**: Allowing `filePath` without an explicit directory allowlist broadens local disk read scope; checking `stat` separately from reading leaves a TOCTOU gap; ragged grids and repeated large MCP calls can amplify memory usage.
+- **Decision**:
+  1. Require `BALANCE_MASK_ALLOWED_DIR` to enable MCP `filePath`; resolve real paths, enforce allowlist + resolved `.csv`/`.tsv` extension, and open a single read-only file descriptor (`openSync` → `fstatSync` → `readSync` → `closeSync`) capped at `10 MiB`, never echoing host paths on error.
+  2. Cap normalized tables at `100,000` cells before padding, inline MCP inputs at `2 MiB`, MCP responses at `4 MiB` (with compact JSON serialization and optional `outputFormat`), and `LocalSessionStore` at `256` entries AND `16 MiB` cumulative estimated heap (LRU eviction + lazy 30-minute TTL).
+- **Reopen Trigger**: If streaming large-table workflows (>100k cells) are added in a future wave.

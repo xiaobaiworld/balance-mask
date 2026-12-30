@@ -38,7 +38,7 @@
     },
     "passed": {
       "type": "boolean",
-      "description": "True if and only if every verified equation passed with 0.00 error."
+      "description": "True if and only if all declared equations passed on both original and scaled tables with 0.00 error, at least one monetary cell was scaled (for scaling reports), and no header-currency or privacy checks failed."
     },
     "summary": {
       "$ref": "#/$defs/AuditReportSummary"
@@ -213,8 +213,8 @@
           "originalExpected": "745000.00",
           "originalActual": "745000.00",
           "originalError": "0.00",
-          "scaledExpected": "1098002.60",
-          "scaledActual": "1098002.60",
+          "scaledExpected": "1098002.61",
+          "scaledActual": "1098002.61",
           "scaledError": "0.00",
           "passed": true
         },
@@ -226,8 +226,8 @@
           "originalExpected": "255000.00",
           "originalActual": "255000.00",
           "originalError": "0.00",
-          "scaledExpected": "375826.40",
-          "scaledActual": "375826.40",
+          "scaledExpected": "375826.39",
+          "scaledActual": "375826.39",
           "scaledError": "0.00",
           "passed": true
         },

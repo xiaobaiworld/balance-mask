@@ -175,7 +175,15 @@ function parseMagnitudeToCents(magnitude: string): {
   };
 }
 
-export function parseEnUsMoney(raw: string): ParsedMoney | null {
+export interface ParseMoneyOptions {
+  /**
+   * When true, bare 4-digit integers in 1900–2099 (e.g., 1000 scaled by 2 -> 2000)
+   * are accepted as monetary values. Used when validating/restoring known scaled cells (B2).
+   */
+  allowYearLike?: boolean;
+}
+
+export function parseEnUsMoney(raw: string, options: ParseMoneyOptions = {}): ParsedMoney | null {
   const trimmed = raw.trim();
   if (!trimmed) {
     return null;
@@ -256,8 +264,10 @@ export function parseEnUsMoney(raw: string): ParsedMoney | null {
     return null;
   }
 
-  // Guard standalone 4-digit years (e.g. 2024, 2026) when bare unformatted integer
+  // Guard standalone 4-digit years (e.g. 2024, 2026) when bare unformatted integer,
+  // unless parsing a known monetary coordinate during validation/restoration (B2).
   if (
+    !options.allowYearLike &&
     !hasDollar &&
     !parsed.hasCommas &&
     parsed.decimals === 0 &&

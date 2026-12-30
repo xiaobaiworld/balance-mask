@@ -492,11 +492,15 @@ export function expandEquations(
         const isExplicit = Boolean(eq.rows);
 
         if (eq.type === "ratio") {
-          if (!isExplicit && !parsePercentage(targetRaw)) {
-            continue;
-          }
           const numCol = resolveColIndex(eq.numerator, rows, hasHeaderRow);
           const denCol = resolveColIndex(eq.denominator, rows, hasHeaderRow);
+          const hasOperands =
+            parseEnUsMoney(rows[row]?.[numCol] ?? "") !== null ||
+            parseEnUsMoney(rows[row]?.[denCol] ?? "") !== null;
+          // Never skip a row whose numerator/denominator has monetary values even if target is "ERROR"/invalid (A2)
+          if (!isExplicit && !parsePercentage(targetRaw) && !hasOperands) {
+            continue;
+          }
           concrete.push({
             kind: "ratio",
             uid: `${idx}:${row}:${targetCol}`,
@@ -822,8 +826,14 @@ export function verifyBalance(
     throw new Error("INVALID_EQUATION: equations must be an array");
   }
   const rows = normalizeTableInput(table);
+  const colCount = rows[0]?.length ?? 0;
   const hasHeaderRow = options.hasHeaderRow ?? true;
   const labelColumn = options.labelColumn ?? 0;
+  if (!Number.isInteger(labelColumn) || labelColumn < 0 || (colCount > 0 && labelColumn >= colCount)) {
+    throw new Error(
+      `UNKNOWN_REFERENCE: labelColumn (${labelColumn}) is out of bounds for table with ${colCount} column(s)`
+    );
+  }
 
   const concrete = expandEquations(rows, equations, {
     hasHeaderRow,

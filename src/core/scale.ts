@@ -42,6 +42,14 @@ export const DEFAULT_PRIVACY_NOTE = [
   "[Do not reformat, round, or infer original values; all ratios and balance equations remain preserved.]",
 ].join("\n");
 
+const EMBEDDED_CURRENCY_RE = /\$\s*\d|\(\s*\$\s*\d|\bUSD\s*\$?\s*\d/i;
+
+function containsUnmaskedMonetarySignal(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return parseEnUsMoney(trimmed) !== null || EMBEDDED_CURRENCY_RE.test(trimmed);
+}
+
 interface WorkingCell {
   row: number;
   col: number;
@@ -724,6 +732,11 @@ export function scaleFinancialTable(
   const colCount = originalRows[0]?.length ?? 0;
   const hasHeaderRow = options.hasHeaderRow ?? true;
   const labelColumn = options.labelColumn ?? 0;
+  if (!Number.isInteger(labelColumn) || labelColumn < 0 || (colCount > 0 && labelColumn >= colCount)) {
+    throw new Error(
+      `UNKNOWN_REFERENCE: labelColumn (${labelColumn}) is out of bounds for table with ${colCount} column(s)`
+    );
+  }
   const startRow = hasHeaderRow ? 1 : 0;
   const headers = hasHeaderRow && rowCount > 0 ? [...originalRows[0]!] : [];
   const rowLabels = originalRows.map((r) => r[labelColumn] ?? "");
@@ -792,8 +805,27 @@ export function scaleFinancialTable(
     protectedRowMap.set(rowIdx, {
       row: rowIdx,
       label: originalRows[rowIdx]?.[labelColumn] ?? "",
+      fingerprint: [],
       reason: "explicit_option",
     });
+  }
+
+  // A1: Scan skipped header row & label column for embedded/explicit monetary values
+  let residualHeaderMoneyCount = 0;
+  if (hasHeaderRow && rowCount > 0) {
+    for (let c = 0; c < colCount; c++) {
+      if (containsUnmaskedMonetarySignal(headers[c] ?? "")) {
+        residualHeaderMoneyCount += 1;
+      }
+    }
+  }
+  let residualLabelMoneyCount = 0;
+  if (colCount > 0 && !includeColSet.has(labelColumn)) {
+    for (let r = startRow; r < rowCount; r++) {
+      if (containsUnmaskedMonetarySignal(originalRows[r]?.[labelColumn] ?? "")) {
+        residualLabelMoneyCount += 1;
+      }
+    }
   }
 
   // 2. Expand & validate ALL declared equations against original table (P0-2)
@@ -938,6 +970,16 @@ export function scaleFinancialTable(
     );
   }
 
+  if (residualHeaderMoneyCount > 0) {
+    warnings.push(
+      `UNMASKED_HEADER_AMOUNT: Header row contains ${residualHeaderMoneyCount} monetary value(s). If this table has no header row, pass hasHeaderRow: false.`
+    );
+  }
+  if (residualLabelMoneyCount > 0) {
+    warnings.push(
+      `UNMASKED_LABEL_AMOUNT: Label column contains ${residualLabelMoneyCount} cell(s) with embedded monetary value(s).`
+    );
+  }
   if (residualMixedCount > 0) {
     warnings.push(
       `UNMASKED_MIXED_TEXT: ${residualMixedCount} mixed-text cell(s) containing embedded numbers or currency symbols were left unmasked.`
@@ -956,6 +998,24 @@ export function scaleFinancialTable(
 
   const factorNum = rational.numerator;
   const factorDen = rational.denominator;
+  const isIdentityFactor = factorNum === factorDen;
+  if (isIdentityFactor && options.strictPrivacy) {
+    warnings.push(
+      "IDENTITY_FACTOR_BLOCKED: Scaling factor 1.0 leaves monetary values unchanged and is rejected under strictPrivacy."
+    );
+  }
+
+  let unchangedNonZeroCount = 0;
+  for (const cell of working.values()) {
+    if (cell.originalCents !== 0n && cell.scaledCents === cell.originalCents) {
+      unchangedNonZeroCount += 1;
+    }
+  }
+  if (unchangedNonZeroCount > 0 && !isIdentityFactor) {
+    warnings.push(
+      `ROUNDING_UNCHANGED_CELLS: ${unchangedNonZeroCount} small non-zero cell(s) rounded to their original value under the chosen factor.`
+    );
+  }
 
   // 4. Render scaled rows & construct SessionMap + collision index
   const scaledRows: string[][] = originalRows.map((r) => [...r]);
@@ -1041,6 +1101,11 @@ export function scaleFinancialTable(
       passedEqs += 1;
     } else {
       failedEqs += 1;
+      if (!scaledEv.passed && origEv?.passed !== false) {
+        warnings.push(
+          `EQUATION_FAILED: Scaled equation "${scaledEv.id}" (${scaledEv.target}) failed verification (scaled error: ${scaledEv.errorStr}).`
+        );
+      }
     }
     if (scaledEv.errorCentsAbs !== null && scaledEv.errorCentsAbs > maxAbsCents) {
       maxAbsCents = scaledEv.errorCentsAbs;
@@ -1068,6 +1133,14 @@ export function scaleFinancialTable(
 
   const nowIso = new Date().toISOString();
   const scaledTable = buildFormattedTable(scaledRows);
+  const sortedScaledCols = Array.from(scaledColSet).sort((a, b) => a - b);
+  const fingerprintColumns = Array.from({ length: colCount }, (_, c) => c).filter(
+    (c) => !scaledColSet.has(c)
+  );
+  const rowFingerprints = originalRows.map((r) => fingerprintColumns.map((c) => r[c] ?? ""));
+  for (const pr of protectedRowMap.values()) {
+    pr.fingerprint = [...(rowFingerprints[pr.row] ?? [])];
+  }
 
   const sessionMap: SessionMap = {
     version: "1.0.0",
@@ -1082,7 +1155,9 @@ export function scaleFinancialTable(
     colCount,
     headers,
     rowLabels,
-    scaledColumns: Array.from(scaledColSet).sort((a, b) => a - b),
+    fingerprintColumns,
+    rowFingerprints,
+    scaledColumns: sortedScaledCols,
     protectedColumns: Array.from(protectedColMap.values()).sort((a, b) => a.col - b.col),
     protectedRows: Array.from(protectedRowMap.values()).sort((a, b) => a.row - b.row),
     cells: sessionCells,
@@ -1090,8 +1165,10 @@ export function scaleFinancialTable(
     collisions,
   };
 
-  const residualUnmaskedCount = residualMixedCount + residualSciCount;
-  const strictPrivacyFailed = Boolean(options.strictPrivacy) && residualUnmaskedCount > 0;
+  const residualUnmaskedCount =
+    residualMixedCount + residualSciCount + residualHeaderMoneyCount + residualLabelMoneyCount;
+  const strictPrivacyFailed =
+    Boolean(options.strictPrivacy) && (residualUnmaskedCount > 0 || isIdentityFactor);
   const passed =
     failedEqs === 0 &&
     reconResult.feasible &&

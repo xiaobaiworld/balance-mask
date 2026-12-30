@@ -157,6 +157,7 @@ export interface ProtectedColumnInfo {
 export interface ProtectedRowInfo {
   row: number;
   label: string;
+  fingerprint: string[];
   reason: string;
 }
 
@@ -173,6 +174,8 @@ export interface SessionMap {
   colCount: number;
   headers: string[];
   rowLabels: string[];
+  fingerprintColumns: number[];
+  rowFingerprints: string[][];
   scaledColumns: number[];
   protectedColumns: ProtectedColumnInfo[];
   protectedRows: ProtectedRowInfo[];

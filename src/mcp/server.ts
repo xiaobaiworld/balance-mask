@@ -1,9 +1,17 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from "node:fs";
 import { extname, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
+  normalizeTableInput,
   restoreTable,
   scaleFinancialTable,
   verifyBalance,
@@ -21,6 +29,11 @@ const SERVER_VERSION = "0.1.0";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const MAX_LOCAL_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
+const MAX_INLINE_INPUT_BYTES = 2 * 1024 * 1024; // 2 MiB
+const MAX_MCP_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
+const DEFAULT_MAX_SESSIONS = 256;
+const DEFAULT_MAX_SESSION_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB
+const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000; // 30 min (lazy expiry on read/write)
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -49,22 +62,44 @@ export type JsonRpcResponse = JsonRpcSuccess | JsonRpcError;
 
 interface StoredSession {
   sessionMap: SessionMap;
+  estimatedBytes: number;
   createdAtMs: number;
   lastAccessedMs: number;
+}
+
+class InvalidParamsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidParamsError";
+  }
+}
+
+class SanitizedMcpError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "SanitizedMcpError";
+    this.code = code;
+  }
 }
 
 /**
  * Private in-process session store keeping original values and scaling factors
  * strictly local to the MCP server process (never exposed to LLM clients, P0-7).
+ * Enforces BOTH entry count and cumulative estimated memory byte budgets (B4).
+ * TTL is enforced lazily on access/insertion (no background zeroization timer).
  */
 export class LocalSessionStore {
   private readonly store = new Map<string, StoredSession>();
   private readonly maxSessions: number;
+  private readonly maxTotalBytes: number;
   private readonly ttlMs: number;
+  private currentTotalBytes = 0;
 
-  constructor(options?: { maxSessions?: number; ttlMs?: number }) {
-    this.maxSessions = options?.maxSessions ?? 256;
-    this.ttlMs = options?.ttlMs ?? 30 * 60 * 1000;
+  constructor(options?: { maxSessions?: number; maxTotalBytes?: number; ttlMs?: number }) {
+    this.maxSessions = options?.maxSessions ?? DEFAULT_MAX_SESSIONS;
+    this.maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_MAX_SESSION_TOTAL_BYTES;
+    this.ttlMs = options?.ttlMs ?? DEFAULT_SESSION_TTL_MS;
   }
 
   private generateSessionId(): string {
@@ -77,28 +112,53 @@ export class LocalSessionStore {
     return `bm_sess_${hex}`;
   }
 
-  private prune(nowMs: number): void {
+  private estimateBytes(sessionMap: SessionMap): number {
+    // Conservative 2x multiplier over UTF-8 JSON representation for JS object heap overhead
+    return Buffer.byteLength(JSON.stringify(sessionMap), "utf8") * 2;
+  }
+
+  private deleteKey(id: string): void {
+    const existing = this.store.get(id);
+    if (existing) {
+      this.currentTotalBytes = Math.max(0, this.currentTotalBytes - existing.estimatedBytes);
+      this.store.delete(id);
+    }
+  }
+
+  private prune(nowMs: number, incomingBytes: number): void {
     for (const [id, entry] of this.store.entries()) {
       if (nowMs - entry.lastAccessedMs > this.ttlMs) {
-        this.store.delete(id);
+        this.deleteKey(id);
       }
     }
-    while (this.store.size >= this.maxSessions) {
+    while (
+      this.store.size >= this.maxSessions ||
+      (this.store.size > 0 && this.currentTotalBytes + incomingBytes > this.maxTotalBytes)
+    ) {
       const oldestKey = this.store.keys().next().value;
       if (oldestKey === undefined) break;
-      this.store.delete(oldestKey);
+      this.deleteKey(oldestKey);
     }
   }
 
   put(sessionMap: SessionMap): string {
+    const estimatedBytes = this.estimateBytes(sessionMap);
+    if (estimatedBytes > this.maxTotalBytes) {
+      throw new SanitizedMcpError(
+        "SESSION_MEMORY_LIMIT",
+        "Session mapping exceeds maximum local session store memory budget."
+      );
+    }
     const now = Date.now();
-    this.prune(now);
+    this.prune(now, estimatedBytes);
     const id = this.generateSessionId();
     this.store.set(id, {
       sessionMap,
+      estimatedBytes,
       createdAtMs: now,
       lastAccessedMs: now,
     });
+    this.currentTotalBytes += estimatedBytes;
     return id;
   }
 
@@ -109,15 +169,22 @@ export class LocalSessionStore {
       return null;
     }
     if (now - entry.lastAccessedMs > this.ttlMs) {
-      this.store.delete(sessionId);
+      this.deleteKey(sessionId);
       return null;
     }
+    // Refresh recency (LRU)
     entry.lastAccessedMs = now;
+    this.store.delete(sessionId);
+    this.store.set(sessionId, entry);
     return entry.sessionMap;
   }
 
   size(): number {
     return this.store.size;
+  }
+
+  totalBytes(): number {
+    return this.currentTotalBytes;
   }
 }
 
@@ -125,7 +192,7 @@ export const MCP_TOOLS = [
   {
     name: "scale_financial_table",
     description:
-      "Locally scale an en-US financial table (from a local CSV/TSV filePath or inline rows/csv/tsv) by a cryptographically random factor with exact 0.00 balance reconciliation. Stores the reversible mapping privately in local memory and returns only the masked table, sanitized audit report, and an opaque sessionId (zero original values or factors are returned).",
+      "Locally scale an en-US financial table (from a local .csv/.tsv filePath inside BALANCE_MASK_ALLOWED_DIR or inline rows/csv/tsv) with exact bounded 0.00 balance reconciliation. Enforces strict privacy checks by default, stores the reversible mapping privately in local memory, and returns only the masked table, sanitized audit report, and opaque sessionId. Withholds table output if balance or privacy checks fail.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -133,7 +200,7 @@ export const MCP_TOOLS = [
         filePath: {
           type: "string",
           description:
-            "Recommended for privacy: local path to a .csv or .tsv file read directly from disk so raw figures never enter model chat context.",
+            "Local path to a .csv or .tsv file inside BALANCE_MASK_ALLOWED_DIR (<= 10 MiB) read directly from disk so raw figures never enter chat context.",
         },
         rows: {
           type: "array",
@@ -142,11 +209,11 @@ export const MCP_TOOLS = [
         },
         csv: {
           type: "string",
-          description: "RFC 4180 CSV string representing the financial table.",
+          description: "RFC 4180 CSV string representing the financial table (<= 2 MiB inline).",
         },
         tsv: {
           type: "string",
-          description: "Tab-separated string representing the financial table.",
+          description: "Tab-separated string representing the financial table (<= 2 MiB inline).",
         },
         equations: {
           type: "array",
@@ -182,7 +249,13 @@ export const MCP_TOOLS = [
         },
         includePrivacyNote: { type: "boolean", default: true },
         strictInputBalance: { type: "boolean", default: false },
-        strictPrivacy: { type: "boolean", default: false },
+        strictPrivacy: { type: "boolean", default: true },
+        outputFormat: {
+          type: "string",
+          enum: ["all", "rows", "csv", "tsv"],
+          default: "all",
+          description: "Select which masked table representation(s) to include in the response.",
+        },
       },
     },
   },
@@ -246,19 +319,14 @@ export const MCP_TOOLS = [
   },
 ] as const;
 
-class InvalidParamsError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "InvalidParamsError";
-  }
-}
-
-function assertAllowedKeys(args: Record<string, unknown>, allowed: ReadonlySet<string>, toolName: string): void {
+function assertAllowedKeys(
+  args: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  toolName: string
+): void {
   const unknown = Object.keys(args).filter((k) => !allowed.has(k));
   if (unknown.length > 0) {
-    throw new InvalidParamsError(
-      `${toolName}: unexpected argument(s): ${unknown.join(", ")}`
-    );
+    throw new InvalidParamsError(`${toolName}: unexpected argument(s): ${unknown.join(", ")}`);
   }
 }
 
@@ -280,46 +348,127 @@ function isRefArray(val: unknown): val is Array<string | number> {
   );
 }
 
+function assertInlineSizeLimit(val: string | string[][]): void {
+  if (typeof val === "string") {
+    if (Buffer.byteLength(val, "utf8") > MAX_INLINE_INPUT_BYTES) {
+      throw new InvalidParamsError(
+        `Inline input exceeds maximum supported size (${MAX_INLINE_INPUT_BYTES} bytes)`
+      );
+    }
+    return;
+  }
+  let totalBytes = 0;
+  for (const row of val) {
+    for (const cell of row) {
+      totalBytes += Buffer.byteLength(cell, "utf8") + 2;
+      if (totalBytes > MAX_INLINE_INPUT_BYTES) {
+        throw new InvalidParamsError(
+          `Inline rows input exceeds maximum supported size (${MAX_INLINE_INPUT_BYTES} bytes)`
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Safely read a local .csv/.tsv file using:
+ * 1) Required BALANCE_MASK_ALLOWED_DIR boundary (B3)
+ * 2) Realpath resolution + boundary check + resolved-path extension check
+ * 3) Single open file descriptor (`openSync` -> `fstatSync` -> `readSync` -> `closeSync`) to avoid TOCTOU
+ * 4) Zero host path echoing in any error returned to the client
+ */
 function readLocalTableFile(filePath: string): TableInput {
   if (filePath.trim().length === 0 || filePath.includes("\0")) {
     throw new InvalidParamsError("filePath must be a non-empty path without null bytes");
   }
-  const ext = extname(filePath).toLowerCase();
-  if (ext !== ".csv" && ext !== ".tsv") {
-    throw new InvalidParamsError(
-      `filePath must point to a .csv or .tsv file (received "${ext || "(none)"}")`
-    );
-  }
 
-  let resolved: string;
-  try {
-    resolved = realpathSync(resolve(filePath));
-  } catch {
-    throw new Error(`FILE_NOT_FOUND: Cannot access local table file "${filePath}"`);
+  // Fast reject non-.csv/.tsv paths before touching the filesystem (also re-checked after realpath below)
+  const rawExt = extname(filePath).toLowerCase();
+  if (rawExt !== ".csv" && rawExt !== ".tsv") {
+    throw new InvalidParamsError("filePath must point to a .csv or .tsv file");
   }
 
   const allowedDir = process.env.BALANCE_MASK_ALLOWED_DIR;
-  if (allowedDir && allowedDir.trim().length > 0) {
-    const resolvedBase = realpathSync(resolve(allowedDir));
-    if (resolved !== resolvedBase && !resolved.startsWith(resolvedBase + sep)) {
-      throw new Error(
-        `PATH_OUTSIDE_ALLOWED_DIR: filePath resolves outside BALANCE_MASK_ALLOWED_DIR`
-      );
-    }
-  }
-
-  const st = statSync(resolved);
-  if (!st.isFile()) {
-    throw new InvalidParamsError("filePath must point to a regular file");
-  }
-  if (st.size > MAX_LOCAL_FILE_BYTES) {
-    throw new InvalidParamsError(
-      `filePath exceeds maximum supported size (${MAX_LOCAL_FILE_BYTES} bytes)`
+  if (!allowedDir || allowedDir.trim().length === 0) {
+    throw new SanitizedMcpError(
+      "FILE_ACCESS_DISABLED",
+      "Local filePath access requires BALANCE_MASK_ALLOWED_DIR to be configured on the MCP server."
     );
   }
 
-  const content = readFileSync(resolved, "utf8");
-  return ext === ".tsv" ? { tsv: content } : { csv: content };
+  let resolvedBase: string;
+  try {
+    resolvedBase = realpathSync(resolve(allowedDir));
+  } catch {
+    throw new SanitizedMcpError(
+      "FILE_ACCESS_CONFIG_ERROR",
+      "Configured BALANCE_MASK_ALLOWED_DIR is unavailable or invalid."
+    );
+  }
+
+  let resolvedTarget: string;
+  try {
+    resolvedTarget = realpathSync(resolve(filePath));
+  } catch {
+    throw new SanitizedMcpError(
+      "FILE_NOT_FOUND",
+      "Requested local table file could not be accessed."
+    );
+  }
+
+  if (resolvedTarget !== resolvedBase && !resolvedTarget.startsWith(resolvedBase + sep)) {
+    throw new SanitizedMcpError(
+      "PATH_OUTSIDE_ALLOWED_DIR",
+      "Requested file resolves outside the configured allowed directory."
+    );
+  }
+
+  // Validate extension on the RESOLVED real path (prevents symlink extension bypass)
+  const ext = extname(resolvedTarget).toLowerCase();
+  if (ext !== ".csv" && ext !== ".tsv") {
+    throw new InvalidParamsError("filePath must resolve to a .csv or .tsv file");
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(resolvedTarget, fsConstants.O_RDONLY);
+  } catch {
+    throw new SanitizedMcpError(
+      "FILE_ACCESS_DENIED",
+      "Requested local table file could not be opened."
+    );
+  }
+
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new InvalidParamsError("filePath must point to a regular file");
+    }
+    if (st.size > MAX_LOCAL_FILE_BYTES) {
+      throw new InvalidParamsError(
+        `filePath exceeds maximum supported size (${MAX_LOCAL_FILE_BYTES} bytes)`
+      );
+    }
+
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    const chunkBuf = Buffer.allocUnsafe(65536);
+    while (true) {
+      const bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+      if (bytesRead === 0) break;
+      totalRead += bytesRead;
+      if (totalRead > MAX_LOCAL_FILE_BYTES) {
+        throw new InvalidParamsError(
+          `filePath exceeds maximum supported size (${MAX_LOCAL_FILE_BYTES} bytes)`
+        );
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    const content = Buffer.concat(chunks, totalRead).toString("utf8");
+    return ext === ".tsv" ? { tsv: content } : { csv: content };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function extractExclusiveTableInput(
@@ -354,18 +503,21 @@ function extractExclusiveTableInput(
     if (!isStringMatrix(args.rows)) {
       throw new InvalidParamsError("rows must be a 2D array of strings (string[][])");
     }
+    assertInlineSizeLimit(args.rows);
     return { tableInput: { rows: args.rows }, textInput: null };
   }
   if (kind === "csv") {
     if (typeof args.csv !== "string") {
       throw new InvalidParamsError("csv must be a string");
     }
+    assertInlineSizeLimit(args.csv);
     return { tableInput: { csv: args.csv }, textInput: null };
   }
   if (kind === "tsv") {
     if (typeof args.tsv !== "string") {
       throw new InvalidParamsError("tsv must be a string");
     }
+    assertInlineSizeLimit(args.tsv);
     return { tableInput: { tsv: args.tsv }, textInput: null };
   }
   if (kind === "filePath") {
@@ -377,6 +529,7 @@ function extractExclusiveTableInput(
   if (typeof args.text !== "string") {
     throw new InvalidParamsError("text must be a string");
   }
+  assertInlineSizeLimit(args.text);
   return { tableInput: null, textInput: args.text };
 }
 
@@ -401,8 +554,8 @@ function validateEquationsParam(val: unknown, required: boolean): BalanceEquatio
 }
 
 /**
- * Strip all original monetary figures and original errors from AuditReport before
- * returning it over MCP so zero sensitive input values leak to the LLM client (P0-7).
+ * Strip all original monetary figures, original errors, and potentially sensitive text
+ * from AuditReport before returning it over MCP (P0-7, A7).
  */
 export function sanitizeAuditReportForMcp(report: AuditReport): AuditReport {
   return {
@@ -429,12 +582,118 @@ export function sanitizeAuditReportForMcp(report: AuditReport): AuditReport {
   };
 }
 
+const PRIVACY_BLOCKING_WARNING_PREFIXES = [
+  "COLUMN_CURRENCY_CONFLICT:",
+  "UNMASKED_HEADER_AMOUNT:",
+  "UNMASKED_LABEL_AMOUNT:",
+  "UNMASKED_MIXED_TEXT:",
+  "UNMASKED_SCIENTIFIC_NOTATION:",
+  "NO_CELLS_SCALED:",
+  "IDENTITY_FACTOR_BLOCKED:",
+];
+
+function extractWarningCodes(warnings: readonly string[]): string[] {
+  const codes = new Set<string>();
+  for (const w of warnings) {
+    const colon = w.indexOf(":");
+    if (colon > 0 && /^[A-Z0-9_]+$/.test(w.slice(0, colon))) {
+      codes.add(w.slice(0, colon));
+    } else {
+      codes.add("VALIDATION_WARNING");
+    }
+  }
+  return Array.from(codes);
+}
+
+/**
+ * Sanitize internal exceptions so MCP responses NEVER leak original calculated errors
+ * (e.g., "original error: 123.45"), raw cell values, or host filesystem paths (A7, B3).
+ */
+function sanitizeCoreErrorForMcp(err: unknown): { error: string; message: string } {
+  if (err instanceof SanitizedMcpError) {
+    return { error: err.code, message: err.message };
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+
+  if (msg.startsWith("UNBALANCED_INPUT:")) {
+    return {
+      error: "UNBALANCED_INPUT",
+      message:
+        "One or more declared balance equations failed verification on the input table before scaling.",
+    };
+  }
+  if (msg.startsWith("CYCLIC_EQUATIONS:")) {
+    return {
+      error: "CYCLIC_EQUATIONS",
+      message: "Circular dependency detected among declared balance equations.",
+    };
+  }
+  if (msg.startsWith("UNKNOWN_REFERENCE:")) {
+    return {
+      error: "UNKNOWN_REFERENCE",
+      message: "One or more equation or column/row references could not be resolved on this table.",
+    };
+  }
+  if (msg.startsWith("AMBIGUOUS_LABEL:")) {
+    return {
+      error: "AMBIGUOUS_LABEL",
+      message: "One or more row or column labels matched multiple entries.",
+    };
+  }
+  if (msg.startsWith("INVALID_EQUATION:")) {
+    return {
+      error: "INVALID_EQUATION",
+      message: "One or more balance equation definitions are invalid.",
+    };
+  }
+  if (msg.startsWith("GRID_LIMIT_EXCEEDED:")) {
+    return {
+      error: "GRID_LIMIT_EXCEEDED",
+      message: "Normalized table exceeds the maximum supported cell budget.",
+    };
+  }
+  if (msg.includes("CSPRNG unavailable")) {
+    return {
+      error: "CSPRNG_UNAVAILABLE",
+      message: "Cryptographic random generator is unavailable in this runtime.",
+    };
+  }
+  if (msg.startsWith("Malformed CSV:") || msg.startsWith("Malformed TSV:")) {
+    return {
+      error: "MALFORMED_TABLE_INPUT",
+      message: "Table input could not be parsed as valid RFC 4180 CSV or TSV.",
+    };
+  }
+  if (msg.startsWith("Invalid scale factor bounds") || msg.startsWith("No valid scale factor interval")) {
+    return {
+      error: "INVALID_FACTOR_BOUNDS",
+      message: "Scale factor bounds or excludeNearOne interval are invalid.",
+    };
+  }
+  return {
+    error: "INTERNAL_ERROR",
+    message: "Tool execution failed due to an internal validation or processing error.",
+  };
+}
+
 function makeToolResult(payload: unknown, isError = false) {
+  const serialized = JSON.stringify(payload);
+  if (Buffer.byteLength(serialized, "utf8") > MAX_MCP_RESPONSE_BYTES) {
+    const errPayload = {
+      error: "RESPONSE_TOO_LARGE",
+      message: `Serialized response exceeds ${MAX_MCP_RESPONSE_BYTES} byte limit; specify outputFormat: "csv" or "rows" to reduce payload size.`,
+    };
+    return {
+      content: [{ type: "text", text: JSON.stringify(errPayload) }],
+      structuredContent: errPayload,
+      isError: true,
+    };
+  }
   return {
     content: [
       {
         type: "text",
-        text: JSON.stringify(payload, null, 2),
+        text: serialized,
       },
     ],
     structuredContent: payload,
@@ -459,6 +718,7 @@ const SCALE_ALLOWED_KEYS = new Set([
   "includePrivacyNote",
   "strictInputBalance",
   "strictPrivacy",
+  "outputFormat",
 ]);
 
 const VERIFY_ALLOWED_KEYS = new Set([
@@ -620,6 +880,14 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
             ) {
               throw new InvalidParamsError("maxFactor must be a positive finite number");
             }
+            if (
+              args.minFactor !== undefined &&
+              args.maxFactor !== undefined &&
+              (args.minFactor as number) > (args.maxFactor as number)
+            ) {
+              throw new InvalidParamsError("minFactor must be <= maxFactor");
+            }
+            // B1: Strictly enforce schema contract: excludeNearOne tuple elements MUST be > 0 and lo <= hi
             if (args.excludeNearOne !== undefined && args.excludeNearOne !== false) {
               if (
                 !Array.isArray(args.excludeNearOne) ||
@@ -627,9 +895,14 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
                 typeof args.excludeNearOne[0] !== "number" ||
                 typeof args.excludeNearOne[1] !== "number" ||
                 !Number.isFinite(args.excludeNearOne[0]) ||
-                !Number.isFinite(args.excludeNearOne[1])
+                !Number.isFinite(args.excludeNearOne[1]) ||
+                args.excludeNearOne[0] <= 0 ||
+                args.excludeNearOne[1] <= 0 ||
+                args.excludeNearOne[0] > args.excludeNearOne[1]
               ) {
-                throw new InvalidParamsError("excludeNearOne must be false or [low, high]");
+                throw new InvalidParamsError(
+                  "excludeNearOne must be false or [low, high] with 0 < low <= high"
+                );
               }
             }
             if (args.protectedColumns !== undefined && !isRefArray(args.protectedColumns)) {
@@ -650,11 +923,34 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
             if (args.strictPrivacy !== undefined && typeof args.strictPrivacy !== "boolean") {
               throw new InvalidParamsError("strictPrivacy must be a boolean");
             }
+            const outputFormat = args.outputFormat ?? "all";
+            if (
+              outputFormat !== "all" &&
+              outputFormat !== "rows" &&
+              outputFormat !== "csv" &&
+              outputFormat !== "tsv"
+            ) {
+              throw new InvalidParamsError('outputFormat must be one of "all", "rows", "csv", "tsv"');
+            }
+
+            // B1: Validate labelColumn against actual table width before scaling
+            const normalizedRows = normalizeTableInput(tableInput!);
+            const actualCols = normalizedRows[0]?.length ?? 0;
+            const effectiveLabelCol = (args.labelColumn as number | undefined) ?? 0;
+            if (actualCols > 0 && effectiveLabelCol >= actualCols) {
+              throw new InvalidParamsError(
+                `labelColumn (${effectiveLabelCol}) is out of bounds for table width ${actualCols}`
+              );
+            }
+
+            // A1/A7: MCP enforces strictPrivacy by default to prevent leaking unmasked headers/labels/mixed prose/1x tables
+            const effectiveStrictPrivacy =
+              args.strictPrivacy !== undefined ? (args.strictPrivacy as boolean) : true;
 
             const scaleOptions: ScaleOptions = {
               equations,
               hasHeaderRow: args.hasHeaderRow as boolean | undefined,
-              labelColumn: args.labelColumn as number | undefined,
+              labelColumn: effectiveLabelCol,
               minFactor: args.minFactor as number | undefined,
               maxFactor: args.maxFactor as number | undefined,
               excludeNearOne: args.excludeNearOne as [number, number] | false | undefined,
@@ -663,21 +959,63 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
               includeColumns: args.includeColumns as Array<string | number> | undefined,
               includePrivacyNote: args.includePrivacyNote as boolean | undefined,
               strictInputBalance: args.strictInputBalance as boolean | undefined,
-              strictPrivacy: args.strictPrivacy as boolean | undefined,
+              strictPrivacy: effectiveStrictPrivacy,
             };
 
-            const scaled = scaleFinancialTable(tableInput!, scaleOptions);
+            const scaled = scaleFinancialTable({ rows: normalizedRows }, scaleOptions);
+            const sanitizedAuditReport = sanitizeAuditReportForMcp(scaled.auditReport);
+
+            const hasBlockingPrivacyWarning = scaled.auditReport.warnings.some((w) =>
+              PRIVACY_BLOCKING_WARNING_PREFIXES.some((prefix) => w.startsWith(prefix))
+            );
+            const isIdentityFactor =
+              scaled.sessionMap.factorNumerator === scaled.sessionMap.factorDenominator;
+
+            // A7: Outbound privacy/verification gate — withhold scaledTable & sessionId whenever
+            // verification fails or unmasked originals / 1x identity factor are detected
+            if (
+              !scaled.auditReport.passed ||
+              scaled.auditReport.summary.scaledCellCount === 0 ||
+              isIdentityFactor ||
+              (effectiveStrictPrivacy && hasBlockingPrivacyWarning)
+            ) {
+              const warningCodes = extractWarningCodes(sanitizedAuditReport.warnings);
+              if (isIdentityFactor && !warningCodes.includes("IDENTITY_FACTOR_BLOCKED")) {
+                warningCodes.push("IDENTITY_FACTOR_BLOCKED");
+              }
+              const withheldPayload = {
+                error: "SCALE_PRIVACY_OR_BALANCE_FAILED",
+                message:
+                  "Masking did not pass balance or privacy verification; table output and sessionId were withheld to prevent exposing unmasked values.",
+                warningCodes,
+                auditReport: sanitizedAuditReport,
+              };
+              return {
+                jsonrpc: "2.0",
+                id,
+                result: makeToolResult(withheldPayload, true),
+              };
+            }
+
             // Store full SessionMap strictly in local private memory; return ONLY opaque sessionId + sanitized output (P0-7)
             const sessionId = sessionStore.put(scaled.sessionMap);
-            const sanitizedAuditReport = sanitizeAuditReportForMcp(scaled.auditReport);
+            const formattedOutput =
+              outputFormat === "all"
+                ? scaled.scaledTable
+                : outputFormat === "rows"
+                  ? { rows: scaled.scaledTable.rows }
+                  : outputFormat === "csv"
+                    ? { csv: scaled.scaledTable.csv }
+                    : { tsv: scaled.scaledTable.tsv };
+
             const safePayload: {
               sessionId: string;
-              scaledTable: typeof scaled.scaledTable;
+              scaledTable: typeof formattedOutput;
               auditReport: AuditReport;
               privacyNote?: string;
             } = {
               sessionId,
-              scaledTable: scaled.scaledTable,
+              scaledTable: formattedOutput,
               auditReport: sanitizedAuditReport,
               ...(scaled.privacyNote ? { privacyNote: scaled.privacyNote } : {}),
             };
@@ -704,9 +1042,18 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
               throw new InvalidParamsError("labelColumn must be a non-negative integer");
             }
 
-            const verified = verifyBalance(tableInput!, equations, {
+            const normalizedRows = normalizeTableInput(tableInput!);
+            const actualCols = normalizedRows[0]?.length ?? 0;
+            const effectiveLabelCol = (args.labelColumn as number | undefined) ?? 0;
+            if (actualCols > 0 && effectiveLabelCol >= actualCols) {
+              throw new InvalidParamsError(
+                `labelColumn (${effectiveLabelCol}) is out of bounds for table width ${actualCols}`
+              );
+            }
+
+            const verified = verifyBalance({ rows: normalizedRows }, equations, {
               hasHeaderRow: args.hasHeaderRow as boolean | undefined,
-              labelColumn: args.labelColumn as number | undefined,
+              labelColumn: effectiveLabelCol,
             });
             return {
               jsonrpc: "2.0",
@@ -752,7 +1099,7 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
                     {
                       code: "MISSING_SESSION_FIELD",
                       location: "sessionId",
-                      message: `Session "${args.sessionId}" not found or expired in local session store`,
+                      message: "Requested sessionId was not found or has expired in local session store.",
                     },
                   ],
                 };
@@ -830,11 +1177,11 @@ export function createMcpServer(options?: { sessionStore?: LocalSessionStore }):
               error: { code: -32602, message: err.message },
             };
           }
-          const message = err instanceof Error ? err.message : String(err);
+          // A7 & B3: Always return strictly sanitized error codes with zero original values or host paths
           return {
             jsonrpc: "2.0",
             id,
-            result: makeToolResult({ error: message }, true),
+            result: makeToolResult(sanitizeCoreErrorForMcp(err), true),
           };
         }
       }

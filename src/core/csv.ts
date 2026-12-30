@@ -1,5 +1,7 @@
 import type { FormattedTable, TableInput } from "./types.js";
 
+export const MAX_TABLE_CELLS = 100_000;
+
 /**
  * RFC 4180 compliant delimiter-separated parser supporting quoted fields,
  * escaped quotes (""), CRLF/LF line endings, embedded commas/newlines,
@@ -158,6 +160,13 @@ export function normalizeTableInput(input: TableInput): string[][] {
   }
 
   const maxCols = rawRows.reduce((max, r) => Math.max(max, r.length), 0);
+  if (rawRows.length * maxCols > MAX_TABLE_CELLS) {
+    throw new Error(
+      `GRID_LIMIT_EXCEEDED: Normalized table (${rawRows.length}x${maxCols} = ${
+        rawRows.length * maxCols
+      } cells) exceeds maximum budget of ${MAX_TABLE_CELLS} cells`
+    );
+  }
   return rawRows.map((r) => {
     if (r.length === maxCols) {
       return [...r];

@@ -18,10 +18,10 @@ When you paste a P&L, balance sheet, or budget into an LLM, naive rounding break
 | Services Revenue | `$198,456.78` | `$292,491.36` | — |
 | Licensing Revenue | `$381,419.77` | `$562,147.52` | — |
 | **Total Revenue** | **`$1,000,000.00`** | **`$1,473,829.00`** | `0.00` error |
-| Cost of Goods Sold | `$312,345.67` | `$460,344.10` | — |
+| Cost of Goods Sold | `$312,345.67` | `$460,344.11` | — |
 | Operating Expenses | `$432,654.33` | `$637,658.50` | — |
-| **Total Expenses** | **`$745,000.00`** | **`$1,098,002.60`** | `0.00` error |
-| **Net Operating Income** | **`$255,000.00`** | **`$375,826.40`** | `0.00` error |
+| **Total Expenses** | **`$745,000.00`** | **`$1,098,002.61`** | `0.00` error |
+| **Net Operating Income** | **`$255,000.00`** | **`$375,826.39`** | `0.00` error |
 | **Operating Margin** | **`25.50%`** | **`25.50%`** | `0.00` error |
 | Valuation Multiple | `4.2x` | `4.2x` | protected |
 | Filing Period | `2026-Q4` | `2026-Q4` | protected |
@@ -31,10 +31,10 @@ When you paste a P&L, balance sheet, or budget into an LLM, naive rounding break
 
 - **Single locale (`en-US`)**: Supports `$1,234.56`, accounting parentheses `($1,234.56)`, leading minus `-$1,234.56`, and trailing minus `1,234.56-`. Non-USD currencies (`€`, `£`, `¥`) are left untouched.
 - **Exact `BigInt` bounded reconciliation**: Solves multi-level accounting trees, 2D row+column cross-tabs, and overlapping shared-variable linear equations strictly within `[floor(v*k), ceil(v*k)]` per cell — guaranteeing `0` sign flips, `0` zero-to-nonzero mutations, and `< 1` unit deviation per cell.
-- **Fail-closed infeasibility**: If a constraint system has no feasible bounded integer solution (for example, when a non-zero protected row is fixed inside a scaled total, or an over-constrained fixed factor violates a ratio on very small denominators), `balance-mask` explicitly reports `passed: false` with diagnostic warnings and suppresses `privacyNote` rather than forging a fake pass.
-- **Cryptographic randomness**: Draws a fresh factor per run via `crypto.getRandomValues` (fails closed if CSPRNG is unavailable). Proportional scaling obfuscates absolute magnitudes while preserving ratios; it is not formal k-anonymity or encryption.
-- **Automatic cell protection & conflict warnings**: Preserves `%`, `x` multiples, dates/quarters, EIN/SKU/ID codes (including period-qualified ID headers like `SKU Q4` or `2026 Account ID`), empty cells, `N/A`, `—`, scientific notation, and mixed-text notes. Flags header-vs-`$` conflicts (`COLUMN_CURRENCY_CONFLICT`), unmasked prose/scientific numbers, and zero-cell scaling (`NO_CELLS_SCALED`).
-- **Fail-closed restoration guard**: Verifies full bidirectional consistency of `sessionMap` (`cells` ↔ `valueIndex` ↔ `collisions`), header & row-label identity, and `protectedRows`; aborts without writing on collisions, reordered rows, tampered cells, or corrupted maps.
+- **Fail-closed infeasibility**: If a constraint system has no feasible bounded integer solution (for example, when a non-zero protected row is fixed inside a scaled total, or an over-constrained fixed factor causes a ratio drift on tiny denominators), `balance-mask` explicitly reports `passed: false`, records failure warnings, and suppresses `privacyNote` rather than forging a fake pass.
+- **Cryptographic randomness**: Draws a fresh factor per run via `crypto.getRandomValues` (fails closed if CSPRNG is unavailable). Proportional scaling obfuscates absolute magnitudes while preserving ratios; it is not formal k-anonymity or encryption, and very small amounts (such as `$0.01`) can round to their original value under certain factors (surfaced via `ROUNDING_UNCHANGED_CELLS`).
+- **Automatic cell protection & privacy residual scanning**: Preserves `%`, `x` multiples, dates/quarters, EIN/SKU/ID codes (including period-qualified ID headers like `SKU Q4` or `2026 Account ID`), empty cells, `N/A`, `—`, scientific notation, and mixed-text notes. Scans skipped header rows and label columns for embedded currency amounts (`UNMASKED_HEADER_AMOUNT`, `UNMASKED_LABEL_AMOUNT`) alongside `COLUMN_CURRENCY_CONFLICT`, `UNMASKED_MIXED_TEXT`, `UNMASKED_SCIENTIFIC_NOTATION`, and `NO_CELLS_SCALED`.
+- **Fail-closed restoration guard**: Verifies mathematical factor-to-cell rounding bounds, full bidirectional consistency of `sessionMap` (`cells` ↔ `valueIndex` ↔ `collisions`), header & full non-scaled row fingerprints, and stable `protectedRows` identity; aborts without writing on collisions, swapped rows, tampered cells, or inconsistent maps.
 - **Zero runtime dependencies & zero network calls**: Pure TypeScript core (browser and Node.js compatible) + local `stdio` MCP server.
 
 ## Node / TypeScript Usage
@@ -94,24 +94,28 @@ console.log(restored.restoredText);
 
 `balance-mask` ships a local-only `stdio` MCP server binary (`balance-mask-mcp`) with **0 network calls** and 3 tools:
 
-- `scale_financial_table` — masks a local `.csv`/`.tsv` file (`filePath`, recommended) or inline table, stores the reversible `sessionMap` privately in local process memory, and returns **only** the masked table, sanitized audit report (with original figures stripped), and an opaque `sessionId`.
+- `scale_financial_table` — masks a local `.csv`/`.tsv` file (`filePath`, requires `BALANCE_MASK_ALLOWED_DIR`) or inline table under strict privacy checks by default, stores `sessionMap` privately in local process memory, and returns **only** the masked table, sanitized audit report (with original values stripped), and an opaque `sessionId`. If balance or privacy checks fail, table output and `sessionId` are withheld (`isError: true`).
 - `verify_balance` — verifies declared `sum`, `diff`, and `ratio` equations on any table.
 - `restore_table` — restores masked tables or AI prose locally using `sessionId`.
 
-### Trust & Data Boundary
+### Trust, Data Boundary & Resource Limits
 
-- **Do not paste raw confidential tables directly into a cloud LLM chat prompt**: if a cloud model constructs inline `rows`/`csv`/`tsv` tool arguments from chat text, the cloud provider has already seen the raw figures before the local MCP tool runs.
-- **Recommended workflow**: Pass a local `filePath` (`.csv` or `.tsv`, optionally restricted via `BALANCE_MASK_ALLOWED_DIR`) to `scale_financial_table` so the MCP server reads raw figures directly from local disk and only exposes masked values + an opaque `sessionId` to the model. Alternatively, mask locally via the Node API or **[mask.shellnav.com](https://mask.shellnav.com)** before pasting into chat.
+- **Raw inputs**: Do not paste confidential tables directly into a cloud LLM chat prompt as inline tool arguments — the cloud model sees the prompt before the local MCP tool runs. Configure `BALANCE_MASK_ALLOWED_DIR` and pass `filePath` so the local server reads the `.csv`/`.tsv` file directly from disk via a single opened file descriptor.
+- **`restore_table` output boundary**: `restore_table` returns **real restored figures** to the calling MCP host. If your MCP host automatically feeds `restore_table` tool outputs back into a cloud LLM conversation, the cloud provider will see those restored numbers. Run restoration from a trusted local host script/CLI (or local-only workflow) rather than feeding restored values back to a remote model.
+- **Resource & session limits**: `filePath` reads are capped at `10 MiB`; inline inputs at `2 MiB`; normalized grids at `100,000` cells; single MCP responses at `4 MiB` (use `outputFormat: "csv"` or `"rows"` for compact payloads); local in-memory sessions are bounded to `256` entries and `16 MiB` cumulative estimated heap with **lazy** 30-minute TTL eviction on access/insert (not a background memory-zeroization timer).
 
 ### MCP Client Configuration
 
-Using a local installation (`npm install balance-mask`):
+Using a local installation (`npm install balance-mask`) with an explicit allowed export directory:
 
 ```json
 {
   "mcpServers": {
     "balance-mask": {
-      "command": "./node_modules/.bin/balance-mask-mcp"
+      "command": "./node_modules/.bin/balance-mask-mcp",
+      "env": {
+        "BALANCE_MASK_ALLOWED_DIR": "/path/to/your/financial-exports"
+      }
     }
   }
 }
@@ -124,7 +128,10 @@ Or via `npx` targeting the published `balance-mask` package and its `balance-mas
   "mcpServers": {
     "balance-mask": {
       "command": "npx",
-      "args": ["-y", "--package=balance-mask", "balance-mask-mcp"]
+      "args": ["-y", "--package=balance-mask", "balance-mask-mcp"],
+      "env": {
+        "BALANCE_MASK_ALLOWED_DIR": "/path/to/your/financial-exports"
+      }
     }
   }
 }
