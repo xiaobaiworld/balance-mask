@@ -1,0 +1,72 @@
+{
+  "name": "balance-mask",
+  "version": "0.1.0",
+  "description": "Zero-dependency en-US financial table masking with exact 0.00 balance reconciliation and a local stdio MCP server.",
+  "license": "MIT",
+  "author": "xiaobaiworld",
+  "homepage": "https://mask.shellnav.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiaobaiworld/balance-mask.git"
+  },
+  "bugs": {
+    "url": "https://github.com/xiaobaiworld/balance-mask/issues"
+  },
+  "keywords": [
+    "finance",
+    "accounting",
+    "privacy",
+    "data-masking",
+    "reconciliation",
+    "largest-remainder",
+    "mcp",
+    "mcp-server",
+    "stdio",
+    "en-us",
+    "typescript"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp/server.d.ts",
+      "import": "./dist/mcp/server.js"
+    },
+    "./schemas/balance-mask-audit.schema.json": "./schemas/balance-mask-audit.schema.json"
+  },
+  "bin": {
+    "balance-mask-mcp": "./dist/mcp/server.js"
+  },
+  "files": [
+    "dist",
+    "schemas",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "rm -rf dist dist-test",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "build": "rm -rf dist && tsc && chmod +x dist/mcp/server.js",
+    "test": "npm run build && rm -rf dist-test && tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
+    "pack:check": "npm pack --dry-run"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "ajv": "^8.21.0",
+    "ajv-formats": "^3.0.1",
+    "typescript": "^7.1.2"
+  }
+}
