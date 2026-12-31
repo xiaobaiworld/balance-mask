@@ -1,5 +1,7 @@
 # balance-mask
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-xiaobaiworld-balance-mask-48a2117c/badge.svg)](https://www.tensorblock.co/mcp/servers/github-xiaobaiworld-balance-mask-48a2117c)
+
 Zero-dependency TypeScript core library and local `stdio` MCP server for privacy-preserving scaling of `en-US` financial tables with exact bounded `0.00` balance reconciliation.
 
 Try the free browser-based version with no upload required at **[mask.shellnav.com](https://mask.shellnav.com)**.
